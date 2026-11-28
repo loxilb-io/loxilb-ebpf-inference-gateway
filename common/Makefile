@@ -838,6 +838,21 @@ test_h2_no_ep: test_h2_no_ep.c $(H2FX_DEPS) sockproxy_no_ep.h
 test_h2noep: test_h2_no_ep
 	./test_h2_no_ep
 
+# The PROXY protocol v2 header follows the pool a backend connection is for.
+test_h2_ppv2_pool: test_h2_ppv2_pool.c $(H2FX_DEPS)
+	$(H2FX_LINK) -Wl,--wrap=getpeername -Wl,--wrap=getsockname -o $@ test_h2_ppv2_pool.c $(H2FX_SRCS) sockproxy_h2_asan.o \
+		-lnghttp2 -lssl -lcrypto -lpthread
+
+.PHONY: test_h2ppv2
+test_h2ppv2: test_h2_ppv2_pool
+	./test_h2_ppv2_pool
+
+# The HTTP/1.1, MCP retry and pending-connect paths take the setting from the
+# pool too (a source check: the unit harness does not drive them).
+.PHONY: test_ppv2
+test_ppv2:
+	python3 -B test_ppv2_pool_wiring.py
+
 # A request body forwarded to an HTTP/2 backend outlives its client stream.
 test_h2_body_source: test_h2_body_source.c $(H2FX_DEPS)
 	$(H2FX_LINK) -o $@ test_h2_body_source.c $(H2FX_SRCS) sockproxy_h2_asan.o \

@@ -132,6 +132,7 @@ proxy_setup_mcp_retry(proxy_fd_ent_t *pfe, proxy_ep_sel_t *out,
   if (!pool || !pool->mcp_stateless || pool->n_eps <= 0 ||
       pool->n_eps > MAX_PROXY_EP || !pfe->mcp_retry_pending)
     return -1;
+  if (!pool->ppv2) pp2len = 0;  /* the held pool's own setting */
   fc_release_role(&pfe->fc, FC_ROLE_NORMAL);
   for (int a = 1; a <= pool->n_eps; a++) {
     int c = (pfe->ep_num + a) % pool->n_eps;
@@ -1199,6 +1200,9 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
 #endif
           break;
         }
+        /* The pool is fixed from here on: every backend connection below is
+         * this rule's, and carries the header only when the rule asks for it. */
+        if (!tepval->ppv2) pp2len = 0;
 
         /* A rule installed with no endpoints (sockproxy_no_ep.h): the
          * request it takes is answered here and goes to no other rule. No
@@ -2247,6 +2251,7 @@ pd_failover_ok: /* NORMAL success path falls through this label too — the
         int ep = 0;
         tepval = sp_pool_first(node);
         if (tepval == NULL) break;
+        if (!tepval->ppv2) pp2len = 0;  /* the pool's own setting, as above */
         /* No endpoint to hash over: closed (sockproxy_no_ep.h). */
         if (tepval->n_eps <= 0) return -1;
 
