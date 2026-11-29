@@ -1314,6 +1314,20 @@ test_ka_leg: test_ka_leg.c sockproxy_ka_leg.h
 test_ka: test_ka_leg
 	./test_ka_leg
 
+# A client connection whose pool is gone (its rule deleted, or replaced by one
+# with a new pool, while the listener keeps the connection): what its next
+# read does, when a connection marked to end has been answered, and when the
+# 1 Hz pass ends an idle one (sockproxy_held_conn.h, header-only, sanitizers
+# on); and where the product calls those rules, checked in the sources with a
+# negative control per check.
+test_held_conn: test_held_conn.c sockproxy_held_conn.h
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $< -I.
+
+.PHONY: test_heldconn
+test_heldconn: test_held_conn
+	./test_held_conn
+	python3 -B test_held_conn_wiring.py
+
 # A request's header block is edited once and a body read never: the per-read
 # answer of the request framer (sockproxy_creq_block.h) and the header edits
 # (sockproxy_h1_hdr.h), driven by the real llhttp framer over reads cut the

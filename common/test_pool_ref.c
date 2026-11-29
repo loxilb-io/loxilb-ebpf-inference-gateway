@@ -159,6 +159,52 @@ test_delete_without_holders(void)
   CHECK(atomic_load(&finalized) == f0 + 1, "its teardown ran once");
 }
 
+static proxy_epval_t *
+new_pool(const char *key)
+{
+  proxy_epval_t *p = sp_pool_alloc();
+
+  assert(p);
+  snprintf(p->ephash_key, sizeof(p->ephash_key), "%s", key);
+  return p;
+}
+
+/* A connection keeps the pool it was routed to past a delete or a replace
+ * that re-creates the pool; the read path and the 1 Hz pass must tell such a
+ * pool from a live one, and a listener left with no pool from one that has
+ * one (sockproxy_held_conn.h). */
+static void
+test_unlink_marks_pool(void)
+{
+  proxy_map_ent_t ent = { 0 };
+  proxy_fd_ent_t *pfe = calloc(1, sizeof(*pfe));
+  proxy_epval_t *a = new_pool("ua.example"), *b = new_pool("ub.example"), *c;
+  uint64_t base = live();
+
+  assert(pfe);
+  CHECK(sp_pool_link(&ent, a) == 0 && sp_pool_link(&ent, b) == 0, "two pools on one listener");
+  CHECK(!sp_pool_is_unlinked(a) && !sp_pool_is_unlinked(b), "link leaves a pool unmarked");
+  CHECK(!sp_pool_is_unlinked(NULL), "no pool reads as not unlinked");
+  CHECK(ent.val.pools_empty_since_ms == 0, "a listener with pools is not empty");
+  sp_pool_hold(&pfe->epv, a);
+  CHECK(sp_pool_unlink(&ent, a) == 0, "the pool a connection holds is deleted");
+  CHECK(sp_pool_is_unlinked(a), "unlink marks the pool, which its connection still holds");
+  CHECK(!sp_pool_is_unlinked(b), "the other pool on the listener stays unmarked");
+  CHECK(ent.val.pools_empty_since_ms == 0, "a listener with a pool left is not empty");
+  CHECK(sp_pool_unlink(&ent, b) == 0, "the last pool is deleted");
+  CHECK(ent.val.pools_empty_since_ms != 0, "the last unlink records when the listener became empty");
+  c = new_pool("uc.example");
+  CHECK(sp_pool_link(&ent, c) == 0, "a pool is created on the empty listener");
+  CHECK(ent.val.pools_empty_since_ms == 0, "link clears the empty time");
+  CHECK(!sp_pool_is_unlinked(c) && sp_pool_is_unlinked(a),
+        "the new pool is unmarked, the held one stays marked");
+  CHECK(sp_pool_unlink(&ent, c) == 0, "the new pool is deleted too");
+  sp_pool_release_conn(pfe);
+  drain();
+  CHECK(live() == base - 2, "the three pools are freed once nothing holds them");
+  free(pfe);
+}
+
 static void
 test_connection_holds_across_delete(void)
 {
@@ -372,16 +418,6 @@ test_index(void)
   CHECK(sp_pool_index(&ent) == NULL && sp_pool_first(&ent) == NULL, "no pool, no index");
   drain();
   CHECK(live() == base, "all freed");
-}
-
-static proxy_epval_t *
-new_pool(const char *key)
-{
-  proxy_epval_t *p = sp_pool_alloc();
-
-  assert(p);
-  snprintf(p->ephash_key, sizeof(p->ephash_key), "%s", key);
-  return p;
 }
 
 static void
@@ -628,6 +664,7 @@ main(void)
 
   test_delete_without_holders();
   test_connection_holds_across_delete();
+  test_unlink_marks_pool();
   test_each_holder_alone();
   test_overwrite_and_rebind();
   test_unbind_once_across_threads();

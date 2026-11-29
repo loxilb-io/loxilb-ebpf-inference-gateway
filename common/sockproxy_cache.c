@@ -648,6 +648,11 @@ proxy_xmit_cache(proxy_fd_ent_t *ent)
           shutdown(ent->fd, SHUT_RDWR);
           return -1;
         }
+      } else if (sp_pool_held_end_due(ent)) {
+        /* Its pool is gone and the answer it was owed is out
+         * (sockproxy_held_conn.h). */
+        shutdown(ent->fd, SHUT_RDWR);
+        return -1;
       } else if (ent->peer_eof) {
         // CRITICAL FIX: the peer closed; close gracefully now the cache is out
         log_info("✅ [GRACEFUL_CLOSE] fd=%d: Cache drained after peer EOF - closing connection gracefully",

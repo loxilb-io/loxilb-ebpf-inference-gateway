@@ -16,10 +16,12 @@
 #include "log.h"
 #include "sockproxy.h"
 #include "sockproxy_pool.h"
+#include "sockproxy_held_conn.h"
 
 typedef struct sp_pool_hdr {
   _Atomic uint32_t refs;
   _Atomic uint8_t queued;              /* work is waiting on the reclaimer */
+  _Atomic uint8_t unlinked;            /* taken out of its listener's table */
   uint64_t born_ms;
   proxy_epval_t *waiting_next;         /* the listener's pools_waiting list */
   sp_qsbr_work_t work;
@@ -201,6 +203,26 @@ sp_pool_unlinked(proxy_epval_t *p)
   pool_queue(pool_hdr(p), pool_table_drop);
 }
 
+int
+sp_pool_is_unlinked(const proxy_epval_t *p)
+{
+  if (!p)
+    return 0;
+  return atomic_load_explicit(&pool_hdr(p)->unlinked, memory_order_acquire);
+}
+
+int
+sp_pool_held_end_due(const proxy_fd_ent_t *c)
+{
+  if (!c || !atomic_load_explicit(&((proxy_fd_ent_t *)c)->held_end, memory_order_acquire))
+    return 0;
+  return sp_held_end_due(1, __atomic_load_n(&c->cache_head, __ATOMIC_RELAXED) == NULL &&
+                            !__atomic_load_n(&c->cache_draining, __ATOMIC_RELAXED),
+                         atomic_load_explicit(&((proxy_fd_ent_t *)c)->cresp_completed,
+                                              memory_order_relaxed),
+                         c->held_end_upto);
+}
+
 uint32_t
 sp_pool_refs(const proxy_epval_t *p)
 {
@@ -289,8 +311,10 @@ int
 sp_pool_link(proxy_map_ent_t *ent, proxy_epval_t *p)
 {
   HASH_ADD_KEYPTR(hh, ent->val.ephash, p->ephash_key, strlen(p->ephash_key), p);
-  if (sp_pool_index_publish(ent) == 0)
+  if (sp_pool_index_publish(ent) == 0) {
+    ent->val.pools_empty_since_ms = 0;
     return 0;
+  }
   HASH_DEL(ent->val.ephash, p);
   return -1;
 }
@@ -298,7 +322,15 @@ sp_pool_link(proxy_map_ent_t *ent, proxy_epval_t *p)
 int
 sp_pool_unlink(proxy_map_ent_t *ent, proxy_epval_t *p)
 {
+  /* Before the index without it is published: a worker that no longer finds
+   * the pool there and looks at a connection still holding it sees it gone. */
+  atomic_store_explicit(&pool_hdr(p)->unlinked, 1, memory_order_release);
   HASH_DEL(ent->val.ephash, p);
+  if (!ent->val.ephash && !ent->val.pools_empty_since_ms) {
+    uint64_t now = pool_now_ms();
+
+    ent->val.pools_empty_since_ms = now ? now : 1;   /* 0 means "has a pool" */
+  }
   if (sp_pool_index_publish(ent) == 0) {
     sp_pool_unlinked(p);
     return 0;

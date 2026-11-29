@@ -87,6 +87,7 @@
 #include "sockproxy_h2.h"
 #include "sockproxy_teardown_settle.h"
 #include "sockproxy_ka_leg.h"
+#include "sockproxy_held_conn.h"
 #include "sockproxy_hc.h"         /* half-close observation hooks */
 #include "sockproxy_hold.h"       /* half-close hold: sp_notify_arm */
 /* pure HTTP-message-end detector (chunked "0\r\n\r\n" /
@@ -3459,6 +3460,8 @@ skip_deferred_masking:
     sp_hold_progress(rfd_ent);
     if (sp_hold_settle(rfd_ent)) {
       shutdown(rfd_ent->fd, SHUT_RDWR);   /* the held client's answer is out */
+    } else if (sp_pool_held_end_due(rfd_ent)) {
+      shutdown(rfd_ent->fd, SHUT_RDWR);   /* its pool is gone and the owed answer is out */
     }
     pfe_ent_accouting(rfd_ent, n, 1);
     PROXY_ENT_UNLOCK(rfd_ent);
@@ -12132,6 +12135,7 @@ creq_on_message_complete(llhttp_t *parser)
     return 0;
   }
   creq_block_msg_done(&pfe->creq_blk);
+  atomic_store_explicit(&pfe->creq_framing_lost, 0, memory_order_relaxed);
   atomic_fetch_add_explicit(&pfe->cresp_forwarded, 1, memory_order_relaxed);
   /* A response to HEAD carries no body however its Content-Length reads, and
    * llhttp in response mode cannot know the method. Queue the bit for the
@@ -12254,9 +12258,13 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     creq_parser_init(client);
   }
   creq_block_read_begin(&client->creq_blk);
+  /* Before this read's requests are counted: what a connection whose pool
+   * is gone still owes answers for (sockproxy_held_conn.h). */
+  client->creq_fwd_at_read = atomic_load_explicit(&client->cresp_forwarded, memory_order_relaxed);
   if (llhttp_get_errno(&client->creq_parser) == HPE_PAUSED_UPGRADE) {
     /* The connection switched protocols (sp_h1_switched): these bytes are
      * the other protocol's, and no read is a header block any more. */
+    atomic_store_explicit(&client->creq_framing_lost, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 0);
     return;
   }
@@ -12265,6 +12273,7 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     /* An upgrade request. It is framed like any other, and the framer stays
      * paused until the client's next read, when sp_h1_switched() looks at
      * the answer. */
+    atomic_store_explicit(&client->h1_upgrade_asked, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 1);
     return;
   }
@@ -12272,6 +12281,7 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     log_debug("[CREQ_FRAMING] fd=%d llhttp err=%d (%s) — relay unaffected, framer reset",
               client->fd, rerr, llhttp_errno_name(rerr));
     creq_parser_init(client);
+    atomic_store_explicit(&client->creq_framing_lost, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 0);
     return;
   }
@@ -14897,9 +14907,58 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * pass unstripped. So such a service re-enters the parse phase at
        * each boundary too when it is not an AI-gateway service. One that is
        * has the arm above, with its condition on a running stream. */
+      /* A connection that is to end because its pool is gone: nothing it
+       * sends is relayed any more (sockproxy_held_conn.h). */
+      if (atomic_load_explicit(&pfe->held_end, memory_order_relaxed)) {
+        pfe->rcv_off = 0;   /* the bytes are dropped: the next read lands at the head */
+        continue;
+      }
       if (!h1_switched && pfe->rcv_off == 0 && pfe->n_rfd > 0 &&
           pfe->pd_phase == PD_PHASE_NONE) {
-        if (pfe->epv && ((proxy_epval_t *)pfe->epv)->pd_disagg_enabled) {
+        /* The pool this connection was routed to is out of the listener's
+         * table: its rule was deleted, or replaced by one with a new pool.
+         * A request beginning in this read must not ride the old leg, which
+         * reaches the old endpoint past whatever the listener has now. It
+         * is routed like a first request (a new rule's gate and endpoint, or
+         * the 503 of a listener with no rule), or, when an earlier answer is
+         * still owed, not relayed: the owed answers go out, then the
+         * connection ends. A read that ends a request under way and begins
+         * the next is not relayed either, and the connection ends now.
+         * Ahead of every other arm, which would keep or re-arm the old leg. */
+        int held_act = sp_held_boundary(sp_pool_is_unlinked((proxy_epval_t *)pfe->epv),
+                                        pfe->creq_blk.at_start,
+                                        pfe->creq_blk.rd_msgs > 0,
+                                        pfe->creq_fwd_at_read !=
+                                          atomic_load_explicit(&pfe->cresp_completed,
+                                                               memory_order_relaxed));
+        if (held_act == SP_HELD_REROUTE) {
+          log_debug("[HELD] fd=%d the rule's pool is gone: releasing the backend leg "
+                    "(n_rfd=%d rfd0=%d), the request is routed afresh",
+                    pfe->fd, pfe->n_rfd, pfe->rfd[0]);
+          proxy_release_rfd_ctx(pfe);
+        } else if (held_act == SP_HELD_SHUT) {
+          log_debug("[HELD] fd=%d the rule's pool is gone and a read that ends a request "
+                    "begins the next: not relayed, closing", pfe->fd);
+          shutdown(pfe->fd, SHUT_RDWR);
+          return -1;
+        } else if (held_act == SP_HELD_END) {
+          int end_now;
+
+          PROXY_ENT_LOCK(pfe);
+          pfe->held_end_upto = pfe->creq_fwd_at_read;
+          atomic_store_explicit(&pfe->held_end, 1, memory_order_release);
+          end_now = sp_pool_held_end_due(pfe);
+          PROXY_ENT_UNLOCK(pfe);
+          log_debug("[HELD] fd=%d the rule's pool is gone with an answer owed: the request "
+                    "is not relayed, the connection ends after the owed answer%s",
+                    pfe->fd, end_now ? " (already out)" : "");
+          if (end_now) {
+            shutdown(pfe->fd, SHUT_RDWR);
+            return -1;
+          }
+          pfe->rcv_off = 0;   /* this read is dropped too */
+          continue;
+        } else if (pfe->epv && ((proxy_epval_t *)pfe->epv)->pd_disagg_enabled) {
           log_debug("[KA_FIX] fd=%d releasing stale backend leg before next keep-alive "
                    "request (n_rfd=%d rfd0=%d) — reframe",
                    pfe->fd, pfe->n_rfd, pfe->rfd[0]);
@@ -15422,6 +15481,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 .tls_ctx_stale = (pfe->n_rfd > 0 &&
                                   proxy_leg_tls_stale((proxy_map_ent_t *)pfe->head,
                                                       pfe->rfd_ent[0])),
+                .pool_gone  = sp_pool_is_unlinked((proxy_epval_t *)pfe->epv),
               };
               int ka_keep = !sp_mcp_enabled(pfe) && ka_leg_reusable(&ka_ctx, &ka_reason);
               /* Prefix routing: a kept leg is released only when this request,
