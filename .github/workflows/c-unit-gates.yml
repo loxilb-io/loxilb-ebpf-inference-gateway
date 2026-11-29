@@ -129,6 +129,12 @@ jobs:
       - name: An HTTP/2 stream whose rule has no endpoints is answered, 503 or 500 (ASan + UBSan)
         run: make -C common test_h2noep
 
+      - name: The PROXY protocol v2 header follows the pool of each backend connection (ASan + UBSan)
+        run: make -C common test_h2ppv2
+
+      - name: The PROXY protocol v2 setting is taken from the pool on every dial path
+        run: make -C common test_ppv2
+
       - name: HTTP/2 request body outlives its client stream (ASan)
         run: make -C common test_h2body
 

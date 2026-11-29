@@ -15,7 +15,7 @@ PREFIX = r'''
 #include <stdint.h>
 #include "sockproxy_fc.h"
 #define MAX_PROXY_EP 32
-typedef struct {int n_eps,mcp_stateless;uint32_t _id;fc_state_t fc;
+typedef struct {int n_eps,mcp_stateless;uint8_t ppv2;uint32_t _id;fc_state_t fc;
  struct {uint32_t xip;uint16_t xport;uint8_t protocol;} eps[32];} proxy_epval_t;
 typedef struct {fc_permit_t fc;void *epv,*head;int mcp_route_active,ep_num,mcp_retry_pending;
  uint32_t mcp_route_mask,mcp_retry_excluded;} proxy_fd_ent_t;

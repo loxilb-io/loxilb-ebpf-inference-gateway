@@ -466,8 +466,8 @@ pd_sg_dual_dispatch(proxy_fd_ent_t *client_pfe)
   {
     uint8_t dpp2buf[28];
     int dpp2len = 0;
-    proxy_map_ent_t *dent = (proxy_map_ent_t *)client_pfe->head;
-    if (dent && dent->val.ppv2) {
+    /* The setting of the pool this leg is dialled for (the held one). */
+    if (tepval && tepval->ppv2) {
       struct sockaddr_in cli, vip;
       socklen_t cl = sizeof(cli), vl = sizeof(vip);
       if (getpeername(client_pfe->fd, (struct sockaddr *)&cli, &cl) == 0 &&
@@ -697,8 +697,8 @@ pd_sg_retry_pair(proxy_fd_ent_t *client_pfe, int dead_idx,
       uint8_t pp2buf[28];
       int pp2len = 0;
       {
-        proxy_map_ent_t *hent = (proxy_map_ent_t *)client_pfe->head;
-        if (hent && hent->val.ppv2) {
+        /* The setting of the pool this leg is dialled for (the held one). */
+        if (tepval && tepval->ppv2) {
           struct sockaddr_in cli, vip;
           socklen_t cl = sizeof(cli), vl = sizeof(vip);
           if (getpeername(client_pfe->fd, (struct sockaddr *)&cli, &cl) == 0 &&
@@ -734,8 +734,8 @@ pd_sg_retry_pair(proxy_fd_ent_t *client_pfe, int dead_idx,
   {
     uint8_t dpp2buf[28];
     int dpp2len = 0;
-    proxy_map_ent_t *dent = (proxy_map_ent_t *)client_pfe->head;
-    if (dent && dent->val.ppv2) {
+    /* The setting of the pool this leg is dialled for (the held one). */
+    if (tepval && tepval->ppv2) {
       struct sockaddr_in cli, vip;
       socklen_t cl = sizeof(cli), vl = sizeof(vip);
       if (getpeername(client_pfe->fd, (struct sockaddr *)&cli, &cl) == 0 &&

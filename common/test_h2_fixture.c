@@ -302,6 +302,19 @@ h2fx_pool(const char *key, int n_eps)
   return p;
 }
 
+void
+h2fx_pool_unlink(proxy_epval_t *p)
+{
+  for (int i = 0; i < fx_n_pools; i++) {
+    if (fx_pools[i] == p) {
+      assert(sp_pool_unlink(&h2fx_ent, p) == 0);
+      fx_pools[i] = fx_pools[--fx_n_pools];
+      return;
+    }
+  }
+  assert(0 && "not a pool of h2fx_pool");
+}
+
 /* ---- the fake backends ---- */
 
 static h2fx_backend_t *
@@ -436,13 +449,14 @@ proxy_setup_ep_connect(uint32_t epip, uint16_t epport, uint8_t protocol,
   int p[2];
 
   (void)epip; (void)epport; (void)protocol; (void)ssl_ctx; (void)pfe;
-  (void)pp2hdr; (void)pp2len;
+  (void)pp2hdr;
   h2fx_connect_calls++;
   assert(h2fx_n_be < H2FX_MAX_BACKENDS);
   if (ssl)
     *ssl = NULL;
   b = &h2fx_be[h2fx_n_be++];
   memset(b, 0, sizeof(*b));
+  b->pp2len = pp2len;
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0);
   assert(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
   b->gw_fd = p[0];

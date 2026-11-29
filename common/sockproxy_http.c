@@ -4285,6 +4285,7 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
         sp_fc_apply_rule(tepval, arg, new_ent, 1);
         tepval->hold_mode = arg->half_close_mode;
         tepval->no_ep_status = arg->no_ep_status;
+        tepval->ppv2 = arg->ppv2 ? 1 : 0;
         tepval->ai_default_tokens = arg->ai_default_tokens;
         tepval->ai_objective_strict = arg->ai_objective_strict;
         /* allocate radix trie for Tier 1 cache affinity */
@@ -4443,7 +4444,6 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   memcpy(&node->key, new_ent, sizeof(proxy_ent_t));
   node->val.main_fd = -1;
   node->val.have_ssl = arg->have_ssl;
-  node->val.ppv2 = arg->ppv2;   /* L7 fullproxy PROXY protocol v2 emission (mandatory when set) */
 
   // Store proxy_arg pointer for later cleanup if heap-allocated
   // This enables proper memory management for both mTLS and non-mTLS cases
@@ -4733,6 +4733,7 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   sp_fc_apply_rule(tepval, arg, new_ent, 1);
   tepval->hold_mode = arg->half_close_mode;
   tepval->no_ep_status = arg->no_ep_status;
+  tepval->ppv2 = arg->ppv2 ? 1 : 0;
   tepval->ai_default_tokens = arg->ai_default_tokens;
   tepval->ai_objective_strict = arg->ai_objective_strict;
   /* allocate radix trie for Tier 1 cache affinity */
@@ -9576,10 +9577,13 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
    * 28-byte v4 header once from the client socket's addresses. key->dip/dport = the
    * real client (getpeername), key->sip/sport = the VIP the client dialed
    * (getsockname). It is sent as the first bytes of each backend connection by
-   * proxy_setup_ep_connect(), before any client payload and before backend TLS. */
+   * proxy_setup_ep_connect(), before any client payload and before backend TLS.
+   * The setting is the rule's, kept on its pool: the header is built here, before
+   * the pool is selected, and sent or not by the selected pool's setting (the
+   * selection below takes pp2len by value and clears it for a pool without it). */
   uint8_t pp2buf[28];
   int pp2len = 0;
-  if (ent->val.ppv2 && protocol == IPPROTO_TCP) {
+  if (protocol == IPPROTO_TCP) {
     pp2len = proxy_build_ppv2_v4(pp2buf, sizeof(pp2buf),
                                  key->dip, (uint16_t)key->dport,   /* src = client */
                                  key->sip, (uint16_t)key->sport);  /* dst = VIP */
@@ -9602,6 +9606,9 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
                        custom_header,  // NEW: Pass custom session header value
                        &ep_sel, &tepval, &seltype, &rid, proxy_ent_epctx(ent), &ssl, key->dip, pfe,
                        (pp2len ? pp2buf : NULL), pp2len);
+  /* A connect left pending sends this copy of the header when it completes:
+   * the selected pool decides it, as it did for the connects made above. */
+  if (!tepval || !tepval->ppv2) pp2len = 0;
   /* bounded backpressured admission. The request was enqueued onto a
    * per-EP parked FIFO inside proxy_setup_ep__/pd_select_prefill. SUSPEND the client
    * fd (EPOLLIN-pause, HUP-only — the exact form at the backpressure pause site) and

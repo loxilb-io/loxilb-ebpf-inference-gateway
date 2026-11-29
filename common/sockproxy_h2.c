@@ -5684,12 +5684,13 @@ h2_have_tepval:
                                        const void *pp2hdr, int pp2len);
 
     /* PROXY protocol v2 (L7 fullproxy, HTTP/2 backend path): emit the client's
-     * real 4-tuple ahead of the backend stream when the rule enables ppv2. The
+     * real 4-tuple ahead of the backend stream when the stream's rule (its pool)
+     * enables ppv2. The
      * client fd (pfe->fd) yields client via getpeername and the dialed VIP via
      * getsockname — the same tuple setup_proxy_path derives from the sockmap key. */
     uint8_t pp2buf[28];
     int pp2len = 0;
-    if (ent->val.ppv2 && ep_proto == IPPROTO_TCP) {
+    if (tepval->ppv2 && ep_proto == IPPROTO_TCP) {
       struct sockaddr_in cli, vip;
       socklen_t cl = sizeof(cli), vl = sizeof(vip);
       if (getpeername(pfe->fd, (struct sockaddr *)&cli, &cl) == 0 &&
