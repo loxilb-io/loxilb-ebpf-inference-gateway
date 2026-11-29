@@ -100,6 +100,16 @@ main(void)
   c = base; c.leg_live = 0;
   expect_release("no live leg", c, KA_LEG_NO_LEG);
 
+  /* The leg's pool was deleted, or replaced by a rule with a new pool, while
+   * the listener kept the connection: the leg reaches an endpoint the
+   * listener no longer routes to, healthy or not. */
+  c = base; c.pool_gone = 1;
+  expect_release("the leg's pool is gone", c, KA_LEG_POOL_GONE);
+  c = base; c.pool_gone = 1; c.leg_live = 0;
+  expect_release("no live leg is reported before a gone pool", c, KA_LEG_NO_LEG);
+  c = base; c.pool_gone = 1; c.ep_healthy = 0; c.next_model = "mistral-7b";
+  expect_release("a gone pool is reported before health and model", c, KA_LEG_POOL_GONE);
+
   /* A leg whose endpoint the connection cannot name. */
   c = base; c.ep_pinned = 0;
   expect_release("leg not pinned to an endpoint", c, KA_LEG_UNPINNED);

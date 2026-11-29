@@ -15,6 +15,10 @@
  *
  * Keep the leg unless routing would have taken the request elsewhere:
  *   - there is no live leg (nothing to keep);
+ *   - the pool the leg was selected from is out of the listener's table: its
+ *     rule was deleted or replaced by one with a new pool, and the listener
+ *     and its connections stay, so the leg reaches an endpoint the listener
+ *     no longer routes to;
  *   - the leg is not pinned to a known endpoint (health cannot be judged);
  *   - the pinned endpoint is no longer healthy (health probe, circuit breaker);
  *   - the request names a different model than the one the leg was selected
@@ -22,9 +26,8 @@
  *   - the leg was made with a backend TLS context the listener has since
  *     replaced (a changed verification policy or certificate): the request
  *     in flight finished on it, the next one must not start on it.
- * A rule that is deleted takes every connection on it down with the
- * listener, and a backend that closes its side ends the leg by itself, so
- * neither needs a case here.
+ * A backend that closes its side ends the leg by itself, so it needs no case
+ * here.
  *
  * Header-only and free of sockproxy.h on purpose, so the rule can be
  * exercised standalone (test_ka_leg.c) - the same shape as
@@ -42,6 +45,7 @@
 #define KA_LEG_UNHEALTHY   3   /* the pinned endpoint failed its health check */
 #define KA_LEG_MODEL       4   /* this request names a different model */
 #define KA_LEG_TLS_CTX     5   /* the leg was made under a replaced TLS policy */
+#define KA_LEG_POOL_GONE   6   /* the leg's pool is out of the listener's table */
 
 /*
  * A connection reduced to what decides reuse. Mirrors the proxy_fd_ent_t
@@ -55,6 +59,17 @@ typedef struct {
   const char *prev_model;   /* model the leg was selected for (resp_model) */
   const char *next_model;   /* this request's effective model */
   int tls_ctx_stale;        /* the leg's TLS context is no longer the listener's */
+  int pool_gone;            /* sp_pool_is_unlinked(epv): the pool the leg was
+                             * selected from is out of the listener's table
+                             * (its rule deleted, or replaced by one with a
+                             * new pool). This is the only guard for a
+                             * request the parse phase gathers with the leg
+                             * up, on a rule whose requests are framed again
+                             * (AI gateway, MCP, identity forwarding): such a
+                             * request can finish in a read that does not
+                             * begin between requests, which the boundary arm
+                             * of sockproxy_held_conn.h never sees. Relayed
+                             * reads are that arm's. */
 } ka_leg_ctx_t;
 
 static inline int
@@ -75,6 +90,8 @@ ka_leg_reusable(const ka_leg_ctx_t *c, int *reason)
 
   if (!c->leg_live) {
     why = KA_LEG_NO_LEG;
+  } else if (c->pool_gone) {
+    why = KA_LEG_POOL_GONE;
   } else if (!c->ep_pinned) {
     why = KA_LEG_UNPINNED;
   } else if (!c->ep_healthy) {
@@ -100,6 +117,7 @@ ka_leg_reason_str(int reason)
   case KA_LEG_UNHEALTHY: return "ep-unhealthy";
   case KA_LEG_MODEL:     return "model-changed";
   case KA_LEG_TLS_CTX:   return "tls-policy-changed";
+  case KA_LEG_POOL_GONE: return "pool-gone";
   default:               return "?";
   }
 }

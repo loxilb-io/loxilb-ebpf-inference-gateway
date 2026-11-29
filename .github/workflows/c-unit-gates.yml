@@ -275,6 +275,9 @@ jobs:
       - name: Whether a keep-alive request may ride the backend leg its predecessor used
         run: make -C common test_ka
 
+      - name: A client connection whose pool is gone is routed afresh or ended (ASan + UBSan)
+        run: make -C common test_heldconn
+
       - name: UC-5 terminal admission framing (exact length, split input, overflow rejection)
         run: make -C common test_admit
 

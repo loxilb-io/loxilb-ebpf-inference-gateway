@@ -102,6 +102,17 @@ void sp_pool_init(void (*fn)(struct proxy_epval *p));
 void sp_pool_fc_hold(struct fc_state *fc);
 void sp_pool_fc_drop(struct fc_state *fc);
 
+/* The pool was taken out of its listener's table (sp_pool_unlink), by a
+ * delete or by a replace that re-creates it; a connection may still hold it.
+ * 0 for NULL. Readable from any thread. */
+int sp_pool_is_unlinked(const struct proxy_epval *p);
+
+/* A client marked to end because its pool is gone (sockproxy_held_conn.h)
+ * whose owed answers are out: the caller shuts it down. Asked after a write
+ * to the client that left its relay cache empty (the client's lock held),
+ * and by the 1 Hz pass. */
+int sp_pool_held_end_due(const struct proxy_fd_ent *c);
+
 uint32_t sp_pool_refs(const struct proxy_epval *p);
 /* Pools allocated and not yet freed (deleted ones still held included), and
  * pools freed since start. */

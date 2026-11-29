@@ -888,6 +888,10 @@ typedef struct proxy_val {
   /* Out of the table but still in the published index, whose rebuild
    * failed: let go of by the next index published. Under the lock. */
   struct proxy_epval *pools_waiting;
+  /* When the table lost its last pool (monotonic ms); 0 while it has one.
+   * Written by sp_pool_link and sp_pool_unlink, read by the 1 Hz pass; both
+   * under the lock (sockproxy_held_conn.h). */
+  uint64_t pools_empty_since_ms;
   struct proxy_fd_ent *fdlist;
   conversation_mapping_t *conv_map;  // Conversation tracking (P0.3)
   pthread_rwlock_t conv_lock;        // Lock for conv_map (P0.3)
@@ -1219,6 +1223,15 @@ struct proxy_fd_ent {
   uint8_t  creq_parser_inited;
   creq_block_t cresp_blk;            // the same for a backend read and its response, kept by the response framer
   creq_block_t creq_blk;             // where the last client read stands in its request (sockproxy_creq_block.h)
+  /* A connection whose pool is gone (sockproxy_held_conn.h). Set on the
+   * client's worker: creq_fwd_at_read before each read is framed, the rest
+   * when a read is not relayed (held_end under this entry's lock). Read by
+   * the relay's writes under that lock and by the 1 Hz pass. */
+  uint32_t creq_fwd_at_read;         // requests framed before the read being framed
+  uint32_t held_end_upto;            // answers to deliver before the connection ends
+  _Atomic uint8_t held_end;          // the connection ends once they are out
+  _Atomic uint8_t h1_upgrade_asked;  // an upgrade request was framed: never ended as idle
+  _Atomic uint8_t creq_framing_lost; // the framer gave up on a read since the last request it framed
 
   llhttp_t cresp_parser;           // HTTP_RESPONSE; settings are one shared static
   uint8_t  cresp_parser_inited;

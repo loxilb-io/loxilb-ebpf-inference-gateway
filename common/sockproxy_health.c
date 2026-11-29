@@ -68,6 +68,7 @@ static int circuit_breaker_heal_guarded(circuit_breaker_t *cb, time_t now);
  * notify_delete_ent so the helper's pfe* signature resolves here. */
 #include "sockproxy_pd_leak.h"
 #include "sockproxy_end_cause.h"
+#include "sockproxy_held_conn.h"
 
 /* Forward declaration for internal use (defined later in this file) */
 static void check_draining_endpoints(void);
@@ -1675,6 +1676,60 @@ check_draining_endpoints(void)
         pfe = pfe_next;
       }
       ito_node = ito_node->next;
+    }
+  }
+
+  /* Client connections whose pool is gone (sockproxy_held_conn.h). The read
+   * path routes their next request afresh; this pass ends the ones that will
+   * not send one, which otherwise keep the deleted pool and a backend
+   * connection to its endpoint for as long as they stay open
+   * (inactiveTimeOut 0: for ever). Only on a listener that has had no pool
+   * for SP_HELD_EMPTY_MS: on one with a pool, or emptied for the moment
+   * between the remove and the create of a replace, an idle connection
+   * stays, and its next request goes to the pool there is. A connection
+   * with a request open, an answer owed, a running stream, HTTP/2, P/D or a
+   * protocol switch is never ended here, nor one the request framer does not
+   * follow (no request framed to its end, or framing lost since: raw TCP). It also ends a connection marked
+   * to end whose owed answer went out without a write to settle it. Like
+   * the passes above, it only shuts the client's fd down under the lock; the
+   * client's worker sees the hangup and tears the connection down, leg and
+   * pool hold with it. */
+  {
+    proxy_map_ent_t *held_node = proxy_struct->head;
+    while (held_node) {
+      uint64_t empty_since = held_node->val.pools_empty_since_ms;
+      proxy_fd_ent_t *pfe = held_node->val.fdlist;
+      while (pfe) {
+        proxy_fd_ent_t *pfe_next = pfe->next;
+        proxy_epval_t *held = sp_pool_holder_peek(&pfe->epv);
+
+        if (pfe->odir == 0 && pfe->fd > 0 && pfe->fd != held_node->val.main_fd) {
+          uint32_t fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+          sp_held_conn_t hc = {
+            .pool_unlinked = held && sp_pool_is_unlinked(held),
+            .framed        = fwd > 0,
+            .framing_lost  = atomic_load_explicit(&pfe->creq_framing_lost, memory_order_relaxed),
+            .req_open      = __atomic_load_n(&pfe->creq_blk.open, __ATOMIC_RELAXED),
+            .owed          = fwd != atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed),
+            .stream        = pfe->sse_active != 0,
+            .h2            = pfe->h2_session != NULL,
+            .pd            = pfe->pd_phase != PD_PHASE_NONE,
+            .upgrade       = atomic_load_explicit(&pfe->h1_upgrade_asked, memory_order_relaxed),
+            .mcp           = atomic_load_explicit(&pfe->mcp_inflight, memory_order_relaxed),
+          };
+          int idle = sp_held_conn_idle(&hc);
+          int end_due = sp_pool_held_end_due(pfe);
+
+          if (end_due || sp_held_idle_close(empty_since, radix_now_ms, idle)) {
+            log_debug("[HELD] fd=%d: %s, closing", pfe->fd,
+                      end_due ? "its pool is gone and the owed answer is out"
+                              : "idle on a listener with no rule");
+            shutdown(pfe->fd, SHUT_RDWR);
+          }
+        }
+        pfe = pfe_next;
+      }
+      held_node = held_node->next;
     }
   }
 
