@@ -78,6 +78,51 @@ expect_release(const char *name, ka_leg_ctx_t c, int want_reason)
   printf("ok   %s: released (%s)\n", name, ka_leg_reason_str(reason));
 }
 
+/* An L7 policy decides every request on its listener (R2): the verdict on a
+ * re-parsed request and what it does to the kept leg. */
+static void
+expect_l7(const char *name, int verdict, int fwd_refs, int owed, int want)
+{
+  int got = ka_l7_action(verdict, fwd_refs, owed);
+  checks++;
+  if (got != want) {
+    printf("FAIL %s: expected %d, got %d\n", name, want, got);
+    failures++;
+    return;
+  }
+  printf("ok   %s\n", name);
+}
+
+static void
+expect_multi(const char *name, int rd_msgs, int at_start, int want)
+{
+  checks++;
+  if (ka_read_multi(rd_msgs, at_start) != want) {
+    printf("FAIL %s: expected %d\n", name, want);
+    failures++;
+    return;
+  }
+  printf("ok   %s\n", name);
+}
+
+static void
+test_l7_every_request(void)
+{
+  expect_l7("no policy: the leg rule decides as before", KA_L7_VERDICT_NONE, 0, 0, KA_L7_AS_TODAY);
+  expect_l7("FORWARD to the pool: the leg rule decides", KA_L7_VERDICT_FORWARD, 0, 0, KA_L7_AS_TODAY);
+  expect_l7("FORWARD to named members: the leg is released", KA_L7_VERDICT_FORWARD, 1, 0, KA_L7_RELEASE);
+  expect_l7("FORWARD while an answer is owed: as before (rides the leg)", KA_L7_VERDICT_FORWARD, 0, 1, KA_L7_AS_TODAY);
+  expect_l7("REJECT/REDIRECT/no match: the policy's answer, then the end", KA_L7_VERDICT_TERMINAL, 0, 0, KA_L7_ANSWER);
+  expect_l7("the same while an answer is owed: nothing written, the end", KA_L7_VERDICT_TERMINAL, 0, 1, KA_L7_END);
+  expect_l7("named members while an answer is owed: the end, no release under it", KA_L7_VERDICT_FORWARD, 1, 1, KA_L7_END);
+
+  expect_multi("a read with no request start", 0, 0, 0);
+  expect_multi("a read that is one whole request", 1, 1, 0);
+  expect_multi("a read that is the rest of one request", 0, 0, 0);
+  expect_multi("two requests in one read", 2, 1, 1);
+  expect_multi("the end of one request and the start of the next", 1, 0, 1);
+}
+
 int
 main(void)
 {
@@ -134,6 +179,7 @@ main(void)
   c = base; c.ep_healthy = 0; c.next_model = "mistral-7b";
   expect_release("unhealthy wins over model change", c, KA_LEG_UNHEALTHY);
 
+  test_l7_every_request();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

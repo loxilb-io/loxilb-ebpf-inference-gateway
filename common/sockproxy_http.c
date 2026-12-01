@@ -14909,6 +14909,25 @@ sp_client_tx_queued(proxy_fd_ent_t *pfe)
   return q;
 }
 
+/* A request decided while an earlier request's answer is still owed ends the
+ * connection without writing into that answer: the request (and whatever of
+ * it is buffered) is dropped, the requests framed past `fwd` were never
+ * forwarded, and nothing more is read from the client (ai_gw_denied): the
+ * connection is held until the owed answer is out where the hold applies,
+ * and closed at once elsewhere, cutting that answer. Returns 1
+ * when the connection is kept for that answer, -1 when it is torn down. */
+static int
+sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
+{
+  atomic_store_explicit(&pfe->cresp_forwarded, fwd, memory_order_relaxed);
+  pfe->rcv_off = 0;
+  pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */
+  if (sp_client_eof_keep(pfe))
+    return 1;
+  shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */
+  return -1;
+}
+
 /* A client read the request framer refused (creq_framing_verdict), acted on
  * before any byte of it is relayed. Returns -1 when the connection is torn
  * down, 1 when it is kept for an answer it is still owed.
@@ -15304,6 +15323,15 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             goto burst_break;
           return -1;
         }
+        /* On a listener with an L7 policy a read carrying more than one
+         * request is refused the same way: the parse phase would route and
+         * decide it by its last request. */
+        if (pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head) &&
+            ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start)) {
+          if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)
+            goto burst_break;
+          return -1;
+        }
       }
 
       // Week 3: Check if this is HTTP/2 connection
@@ -15443,6 +15471,12 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             ai_gw_boundary = 1;
         }
       }
+      /* An L7 policy decides every request on its listener: each one is
+       * framed again and decided at its dispatch (ka_l7_action). An
+       * AI-gateway connection keeps its own condition on a running stream,
+       * whose client bytes end the connection (STREAM_INTRUSION). */
+      int l7_boundary = pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head) &&
+                        (!ai_gw_conn || ai_gw_boundary);
       /* A service whose binding forwards identity owns the X-Auth-* family
        * on every request, and only the parse phase can keep that: it frames
        * the request and strips its header block once, wherever the reads
@@ -15516,7 +15550,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           log_debug("[EPP] fd=%d keep-alive boundary on an EPP rule: releasing the backend leg "
                     "(n_rfd=%d rfd0=%d)", pfe->fd, pfe->n_rfd, pfe->rfd[0]);
           proxy_release_rfd_ctx(pfe);
-        } else if (mcp_boundary || ai_gw_boundary ||
+        } else if (mcp_boundary || ai_gw_boundary || l7_boundary ||
                    (!ai_gw_conn &&
                     proxy_svc_forwards_netid((proxy_map_ent_t *)pfe->head))) {
           log_trace("[KA_FIX] fd=%d gate re-arm on live backend leg "
@@ -16066,6 +16100,34 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 .pool_gone  = sp_pool_is_unlinked((proxy_epval_t *)pfe->epv),
               };
               int ka_keep = !sp_mcp_enabled(pfe) && ka_leg_reusable(&ka_ctx, &ka_reason);
+              /* The listener's L7 policy decides this request too, before it
+               * may ride the leg the previous one set up. */
+              int ka_l7 = KA_L7_AS_TODAY;
+              if (l7_policy_on((proxy_map_ent_t *)pfe->head)) {
+                int l7_refs = 0;
+                int l7_v = l7_route_verdict(pfe, (proxy_map_ent_t *)pfe->head, &l7_refs);
+                uint32_t l7_fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+                int l7_owed = l7_fwd > atomic_load_explicit(&pfe->cresp_completed,
+                                                            memory_order_relaxed) + 1;
+                ka_l7 = ka_l7_action(l7_v == L7_DISPATCH_TERMINATED ? KA_L7_VERDICT_TERMINAL :
+                                     l7_v == L7_DISPATCH_FORWARD ? KA_L7_VERDICT_FORWARD :
+                                     KA_L7_VERDICT_NONE, l7_refs, l7_owed);
+                if (ka_l7 == KA_L7_ANSWER) {
+                  /* REJECT, REDIRECT or no route matched: answered as a
+                   * first request is, and the connection ends. */
+                  (void)l7_route_dispatch(pfe, (proxy_map_ent_t *)pfe->head, NULL);
+                  return -1;
+                }
+                if (ka_l7 == KA_L7_END) {
+                  log_debug("[L7_POLICY] fd=%d request %u decided while an answer is owed: "
+                            "nothing written, the connection ends", pfe->fd, l7_fwd);
+                  if (sp_l7_end_owed(pfe, l7_fwd - 1) > 0)
+                    goto burst_break;
+                  return -1;
+                }
+              }
+              if (ka_l7 == KA_L7_RELEASE)
+                ka_keep = 0;
               /* Prefix routing: a kept leg is released only when this request,
                * on a new connection, would get a radix HIT that excludes the
                * kept endpoint; it then takes the release a model change takes. */
@@ -16078,7 +16140,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
               } else if (ka_ctx.leg_live) {
                 log_debug("[KA_FIX] fd=%d releasing backend leg fd=%d ep=%d (%s) "
                          "before re-selecting", pfe->fd, pfe->rfd[0],
-                         pfe->ep_num, ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
+                         pfe->ep_num, ka_l7 == KA_L7_RELEASE ? "l7 route members" :
+                         ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
                 proxy_release_rfd_ctx(pfe);
               }
             }

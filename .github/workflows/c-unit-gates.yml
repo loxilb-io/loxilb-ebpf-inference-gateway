@@ -240,6 +240,9 @@ jobs:
       - name: A request the framer refuses is refused before any byte of it is relayed (source invariant, mutation-tested)
         run: make -C common check_creq_refuse_order
 
+      - name: An L7 policy decides every request on its listener (source invariant, mutation-tested)
+        run: make -C common check_l7_every_request
+
       - name: The capacity-queue deadline timer is opened by proxy_main before any worker thread (source invariant, mutation-tested)
         run: make -C common check_deadline_init_order
 
