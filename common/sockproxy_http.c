@@ -13658,12 +13658,24 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   }
 
   if (retry >= PROXY_MAPFD_RETRIES) {
-    /* Nothing was published: take the shell off the list and pool it. */
-    proxy_conn_list_del(ent, npfe1);
-    proxy_destroy_eps(new_sd, ep_sel);
-    proxy_release_fd_ctx(npfe1, 0);
-    pfe_recycle(npfe1);
+    /* Nothing was published, so this thread still owns the connection: end
+     * it as a full teardown does, under PROXY_LOCK like proxy_pdestroy. The
+     * HTTP/2 session ALPN may have set up goes first. The release with
+     * reset=1 then unlinks the shell, gives back the fe_conns unit, closes
+     * the socket and frees the SSL object; with reset=0 it did only the
+     * shutdowns, and the shell went back to the pool while the socket, the
+     * SSL object and the connectionLimit unit stayed held for good. This
+     * path runs when the notifier refuses the registration, which is under
+     * load, where a unit lost per connection is worst. The release unlinks,
+     * so there is no separate proxy_conn_list_del (unlinking twice logs an
+     * [FDLIST] unlink miss). */
     log_error("failed to add new_sd %d", new_sd);
+    proxy_destroy_eps(new_sd, ep_sel);
+    PROXY_LOCK();
+    proxy_h2_cleanup_session(npfe1);
+    proxy_release_fd_ctx(npfe1, 1);
+    PROXY_UNLOCK();
+    pfe_recycle(npfe1);
     return PROXY_ACCEPT_NEXT;
   }
 
