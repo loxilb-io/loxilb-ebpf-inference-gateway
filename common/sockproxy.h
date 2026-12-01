@@ -259,6 +259,7 @@ typedef struct proxy_global_stats {
     _Atomic uint64_t pd_connect_retry_same_ep_ok; // attempts that succeeded (affinity preserved)
     _Atomic uint64_t lb_select_failure_shutdown; // non-P/D: selection/connect failed -> raw shutdown, no HTTP error
     _Atomic uint64_t hdr_deadline_drops;         // client connections dropped for not completing their request headers in time
+    _Atomic uint64_t tls_hs_drops[3];            // frontend TLS handshakes that did not complete, by enum sp_tls_hs_end
     // SGLang P/D dual-dispatch observability (mirrors the failover family above)
     _Atomic uint64_t pd_sg_prefill_abort_decode; // prefill drain-leg failure forced a decode-leg abort
     _Atomic uint64_t pd_sg_decode_close_drain;   // decode-leg failure closed the prefill drain leg
