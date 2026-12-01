@@ -54,6 +54,7 @@
 #include "sockproxy_sockmap_gate.h"
 #include "sockproxy_in_ifindex.h"
 #include "sockproxy.h"
+#include "sockproxy_tls_hs.h"   /* frontend handshake budget, end reasons */
 #include "sockproxy_pd_reservation.h"
 #include "sockproxy_pd.h"       /* P/D engine-dialect ops table */
 #include "sockproxy_radix_route.h" /* non-P/D prefix routing, per pool */
@@ -9168,69 +9169,145 @@ proxy_sock_read_err(proxy_fd_ent_t *pfe, int rval)
 /* HTTP/HTTPS Tracing catalog + emit functions moved to sockproxy_trace.c */
 
 
+/*
+ * proxy_ssl_accept - run one frontend TLS handshake on the listener shard
+ *
+ * The handshake runs to completion or to the end of its budget,
+ * SP_TLS_HS_SYNC_BUDGET_MS of wall-clock time counted from the accept
+ * (start_ms, proxy_mono_ms()). The budget is time, not a number of
+ * SSL_accept calls: a client that sends its flights in many segments, or
+ * that has the server ask again for its key share, gets the same time as
+ * one that sends each flight whole. The listener shard does nothing else
+ * while this waits, so the budget is also the longest one handshake holds
+ * up the accepts of every listener.
+ *
+ * The thread's OpenSSL error queue is cleared before each SSL_accept and
+ * left empty on every return, so SSL_get_error() reads this call's outcome
+ * and the next connection handled on this thread reads its own. Nothing is
+ * shut down on a handshake that failed: a close_notify there helps nobody
+ * and would queue another error.
+ *
+ * Returns 0 when the handshake completed. Otherwise -1, with *end set to
+ * why (enum sp_tls_hs_end) and, for SP_TLS_HS_END_ERROR, the first queued
+ * OpenSSL error in errbuf ("" when there was none).
+ */
 static int
-proxy_ssl_accept(void *ssl, int fd)
+proxy_ssl_accept(void *ssl, int fd, uint64_t start_ms, int *end,
+                 char *errbuf, size_t errlen)
 {
-  struct pollfd pfds = { 0 };
-  int n_try = 0;
-  int sel_rc;
-  int ssl_rc;
+  struct pollfd pfds = { .fd = fd };
 
-  pfds.fd = fd;
+  errbuf[0] = '\0';
+  for (;;) {
+    int ssl_rc, ssl_err, sys_errno, left, prc;
+    unsigned long queued;
 
-  for (n_try = 0; n_try < 10; n_try++) {
-    if ((ssl_rc = SSL_accept(ssl)) > 0) {
-      // TLS handshake completed successfully
-
-      // Log negotiated TLS version and cipher
-      int tls_version = SSL_version(ssl);
-      const char *version_str __attribute__((unused)) = SSL_get_version(ssl);
-      const char *cipher_str __attribute__((unused)) = SSL_get_cipher_name(ssl);
-
-      // Try kTLS for TLS 1.2, skip for TLS 1.3
-      if (tls_version == TLS1_2_VERSION) {
-        // Try to enable kernel TLS offload
+    ERR_clear_error();
+    errno = 0;
+    ssl_rc = SSL_accept(ssl);
+    if (ssl_rc > 0) {
+      /* kTLS offload for TLS 1.2; TLS 1.3 stays in user space. */
+      if (SSL_version(ssl) == TLS1_2_VERSION) {
         int ktls_ret __attribute__((unused)) = ktls_try_offload(ssl, fd, 0 /* server side */);
       }
-
-#ifdef HAVE_HTTP_TRACE
-      // Emit TLS handshake event (frontend)
-      // Note: We don't have pfe here, will emit in first data callback
-#endif
-
+      ERR_clear_error();
       return 0;
     }
+    sys_errno = errno;
+    ssl_err = SSL_get_error(ssl, ssl_rc);
+    queued = ERR_peek_error();
 
-    if (ssl_rc == 0) {
+    if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE) {
+      *end = sp_tls_hs_classify(ssl_err, sys_errno, queued);
+      if (*end == SP_TLS_HS_END_ERROR && queued) {
+        ERR_error_string_n(queued, errbuf, errlen);
+      }
+      ERR_clear_error();
       return -1;
     }
 
-    sel_rc = 0;
-    switch (SSL_get_error(ssl, ssl_rc)) {
-      case SSL_ERROR_WANT_READ:
-        log_trace("ssl-accept want-read %s",
-          ERR_error_string(ERR_get_error(), NULL));
-        pfds.events = POLLIN;
-        sel_rc = poll(&pfds, 1, 100);
-        break;
-      case SSL_ERROR_WANT_WRITE:
-        log_trace("ssl-accept want-write %s",
-          ERR_error_string(ERR_get_error(), NULL));
-        pfds.events = POLLOUT;
-        sel_rc = poll(&pfds, 1, 100);
-        break;
-      default:
-        log_error("ssl-accept failed %s",
-          ERR_error_string(ERR_get_error(), NULL));
-        SSL_shutdown(ssl);
-        return -1;
-    }
-    if (sel_rc < 0) {
+    left = sp_tls_hs_remaining_ms(start_ms, proxy_mono_ms(), SP_TLS_HS_SYNC_BUDGET_MS);
+    if (left <= 0) {
+      *end = SP_TLS_HS_END_DEADLINE;
+      ERR_clear_error();
       return -1;
     }
+    log_trace("ssl-accept fd=%d want-%s, %d ms left", fd,
+              ssl_err == SSL_ERROR_WANT_READ ? "read" : "write", left);
+    pfds.events = ssl_err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+    pfds.revents = 0;
+    prc = poll(&pfds, 1, left);
+    if (prc == 0) {
+      *end = SP_TLS_HS_END_DEADLINE;
+      ERR_clear_error();
+      return -1;
+    }
+    if (prc < 0 && errno != EINTR) {
+      snprintf(errbuf, errlen, "poll: %s", strerror(errno));
+      *end = SP_TLS_HS_END_ERROR;
+      ERR_clear_error();
+      return -1;
+    }
+    /* Readable, writable, a hangup SSL_accept will report, or a signal: one
+     * more SSL_accept, even when the budget ran out while poll waited, so
+     * the bytes that woke it are never left unread. */
+  }
+}
+
+/* One log line per second for each way a handshake ends, carrying how many
+ * more ended that way since the previous line. */
+static sp_tls_hs_logrl_t tls_hs_log_rl[SP_TLS_HS_END_N];
+
+/*
+ * proxy_tls_hs_drop - account a frontend handshake that did not complete
+ *
+ * Counted in global_stats.tls_hs_drops[end] (exported as
+ * loxilb_proxy_tls_handshake_drops_total{reason}). A deadline or an error is
+ * logged at warn with the client address, the listener and the time since
+ * accept, which is what an operator needs to tell a slow client from a
+ * scanner without a packet capture. A peer that closed is logged at debug
+ * only: TCP and TLS-hello probes end that way all day. The client address
+ * is the one accept() returned (ss): a peer that already reset has none to
+ * read back from the socket.
+ */
+static void
+proxy_tls_hs_drop(const struct sockaddr_storage *ss, const proxy_map_ent_t *ent,
+                  int end, uint64_t elapsed_ms, const char *err)
+{
+  char peer[INET6_ADDRSTRLEN] = "?";
+  char lis[INET_ADDRSTRLEN] = "?";
+  unsigned pport = 0;
+  uint64_t skipped = 0;
+
+  if (end < 0 || end >= SP_TLS_HS_END_N) {
+    end = SP_TLS_HS_END_ERROR;
+  }
+  atomic_fetch_add_explicit(&global_stats.tls_hs_drops[end], 1, memory_order_relaxed);
+  if (!sp_tls_hs_log_due(&tls_hs_log_rl[end], (int64_t)time(NULL), &skipped)) {
+    return;
   }
 
-  return -1;
+  if (ss->ss_family == AF_INET) {
+    const struct sockaddr_in *a = (const struct sockaddr_in *)ss;
+    inet_ntop(AF_INET, &a->sin_addr, peer, sizeof(peer));
+    pport = ntohs(a->sin_port);
+  } else if (ss->ss_family == AF_INET6) {
+    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)ss;
+    inet_ntop(AF_INET6, &a->sin6_addr, peer, sizeof(peer));
+    pport = ntohs(a->sin6_port);
+  }
+  inet_ntop(AF_INET, &ent->key.xip, lis, sizeof(lis));
+
+  if (end == SP_TLS_HS_END_PEER_CLOSED) {
+    log_debug("[TLS_HS] peer=%s:%u listener=%s:%u dropped after %llu ms (%s), %llu more since the last line",
+              peer, pport, lis, ntohs(ent->key.xport), (unsigned long long)elapsed_ms,
+              sp_tls_hs_end_name(end), (unsigned long long)skipped);
+    return;
+  }
+  log_warn("[TLS_HS] peer=%s:%u listener=%s:%u dropped after %llu ms (%s%s%s), %llu more since the last line",
+           peer, pport, lis, ntohs(ent->key.xport), (unsigned long long)elapsed_ms,
+           sp_tls_hs_end_name(end), err && err[0] ? ": " : "", err ? err : "",
+           (unsigned long long)skipped);
 }
 
 #ifdef HAVE_MTLS
@@ -13259,7 +13336,9 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   // fds do NOT inherit the listener's close-on-exec flag, so a plain accept()
   // leaks every live client connection into any helper loxilb forks, holding
   // those connections open past their proxy session.
-  new_sd = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+  struct sockaddr_storage peer_ss = { 0 };   /* for the handshake log only */
+  socklen_t peer_sl = sizeof(peer_ss);
+  new_sd = accept4(fd, (struct sockaddr *)&peer_ss, &peer_sl, SOCK_CLOEXEC);
 
   if (new_sd < 0) {
     if (errno != EWOULDBLOCK && errno != EAGAIN) {
@@ -13267,6 +13346,8 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
     }
     return PROXY_ACCEPT_DONE; // backlog drained, or an error poll re-reports
   }
+  /* The TLS handshake budget counts from here (proxy_ssl_accept). */
+  uint64_t accept_ms = proxy_mono_ms();
 
   /* connectionLimit of the rule (proxy_map_ent.fe_conn_limit): the per-rule
    * client-connection ceiling the NAT datapath enforces at SYN time for NAT
@@ -13326,10 +13407,10 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
     ssl = SSL_new(front_ctx);
     assert(ssl);
     SSL_set_fd(ssl, new_sd);
-    if (proxy_ssl_accept(ssl, new_sd) < 0) {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-      log_debug("[SSL_HANDSHAKE_FAIL] fd=%d: SSL_accept failed", new_sd);
-#endif
+    int hs_end = SP_TLS_HS_END_ERROR;
+    char hs_err[160];
+    if (proxy_ssl_accept(ssl, new_sd, accept_ms, &hs_end, hs_err, sizeof(hs_err)) < 0) {
+      proxy_tls_hs_drop(&peer_ss, ent, hs_end, proxy_mono_ms() - accept_ms, hs_err);
       SSL_free(ssl);
       close(new_sd);
       ssl = NULL;

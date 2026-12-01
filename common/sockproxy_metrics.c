@@ -334,6 +334,9 @@ proxy_metrics_snapshot_t proxy_get_metrics(void) {
     snapshot.pd_terminator_synthesized = atomic_load(&global_stats.pd_terminator_synthesized);
     snapshot.reap_fallback = atomic_load(&global_stats.reap_fallback);
     snapshot.route_host_missing = atomic_load(&global_stats.route_host_missing);
+    for (int r = 0; r < 3; r++) {
+        snapshot.tls_hs_drops[r] = atomic_load(&global_stats.tls_hs_drops[r]);
+    }
 
     return snapshot;
 }

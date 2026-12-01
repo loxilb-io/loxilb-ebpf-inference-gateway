@@ -117,6 +117,9 @@ jobs:
       - name: The header deadline charges only the block of the connection that armed it (ASan + UBSan and TSan)
         run: make -C common test_hdrdl
 
+      - name: A TLS handshake is given time, not tries, and says why it ended (ASan + UBSan and TSan)
+        run: make -C common test_tlshs
+
       - name: Parser settings shared by every connection are filled once (ASan + UBSan and TSan)
         run: make -C common test_ponce
 

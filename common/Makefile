@@ -706,6 +706,23 @@ test_hdrdl: test_hdr_deadline test_hdr_deadline_tsan
 	./test_hdr_deadline
 	./test_hdr_deadline_tsan
 
+# Frontend TLS handshake: the budget is wall-clock time, not a count of
+# SSL_accept calls; a peer that closed is told apart from a protocol error,
+# checked against a real SSL_accept of the linked OpenSSL; the log line is
+# rate-limited per reason without a data race (the TSan build). Standalone —
+# includes only the pure sockproxy_tls_hs.h.
+test_tls_hs: sockproxy_tls_hs_test.c sockproxy_tls_hs.h
+	$(CC) -Wall -Wextra -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-o $@ $< -I. -pthread -lssl -lcrypto
+
+test_tls_hs_tsan: sockproxy_tls_hs_test.c sockproxy_tls_hs.h
+	$(CC) -Wall -Wextra -g -fsanitize=thread -o $@ $< -I. -pthread -lssl -lcrypto
+
+.PHONY: test_tlshs
+test_tlshs: test_tls_hs test_tls_hs_tsan
+	./test_tls_hs
+	./test_tls_hs_tsan
+
 # llhttp settings shared by every connection are filled once: two threads
 # first-use them together and each parses a complete response and request
 # (ASan + UBSan), and the shared settings are not a data race (TSan).
