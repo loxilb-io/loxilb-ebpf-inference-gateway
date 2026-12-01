@@ -223,6 +223,12 @@ proxy_notifier(int fd, notify_type_t type, void *priv, uint64_t gen)
     return 0;
   }
 
+  /* A client leg whose TLS handshake is still in progress: its events drive
+   * the handshake, not relay traffic (proxy_tls_hs_event). */
+  if (atomic_load_explicit(&pfe->tls_hs, memory_order_acquire)) {
+    return proxy_tls_hs_event(fd, pfe, (int)type, gen);
+  }
+
   /* A backend leg whose connect is still in flight: its first event is the
    * handshake's outcome, not relay traffic. Consumed whole. */
   if (pfe->connect_pending) {

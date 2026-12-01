@@ -345,6 +345,18 @@ void pd_resume_parked(int fd);
  * event: completes the leg, resumes the client and forwards the request it
  * held, or fails the request with a 502. `type` is the notify_type_t mask. */
 int proxy_backend_connect_event(int fd, proxy_fd_ent_t *pfe, int type);
+/* Frontend TLS handshakes in progress (sockproxy_http.c). The event of a
+ * client leg whose handshake is not done yet, on its owner worker: drives
+ * SSL_accept one step and completes the leg, or ends it. `gen` is the
+ * generation the event was dispatched for. */
+int proxy_tls_hs_event(int fd, proxy_fd_ent_t *pfe, int type, uint64_t gen);
+/* The health pass, under PROXY_LOCK: cuts a waiting handshake whose
+ * listener deadline (timeoutTcpInspect) is past. 1 if it was cut. */
+int proxy_tls_hs_deadline_pass(const proxy_map_ent_t *listener, proxy_fd_ent_t *pfe, time_t now);
+/* The release of a client leg: off the pending queue, its token dropped. */
+void proxy_tls_hs_abandon(proxy_fd_ent_t *pfe);
+/* Handshakes waiting now (the pending queue's length). */
+uint64_t proxy_tls_hs_pending(void);
 /* drain (pop + owner-worker wake) EVERY parked-admission entry for an EP that
  * just became ineligible for selection (health inv-flip, circuit-breaker
  * OPEN). The slot-free dequeue pops one head per dying conn — this releases

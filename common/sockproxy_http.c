@@ -9258,56 +9258,394 @@ proxy_ssl_accept(void *ssl, int fd, uint64_t start_ms, int *end,
  * more ended that way since the previous line. */
 static sp_tls_hs_logrl_t tls_hs_log_rl[SP_TLS_HS_END_N];
 
+/* "ip:port" of a peer, for the handshake log; "?:0" when it is not known. */
+static void
+proxy_tls_hs_peer_text(const struct sockaddr_storage *ss, char *buf, size_t len)
+{
+  char ip[INET6_ADDRSTRLEN] = "?";
+  unsigned port = 0;
+
+  if (ss && ss->ss_family == AF_INET) {
+    const struct sockaddr_in *a = (const struct sockaddr_in *)ss;
+    inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip));
+    port = ntohs(a->sin_port);
+  } else if (ss && ss->ss_family == AF_INET6) {
+    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)ss;
+    inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof(ip));
+    port = ntohs(a->sin6_port);
+  }
+  snprintf(buf, len, "%s:%u", ip, port);
+}
+
 /*
- * proxy_tls_hs_drop - account a frontend handshake that did not complete
+ * proxy_tls_hs_note - account a frontend handshake that did not complete
  *
- * Counted in global_stats.tls_hs_drops[end] (exported as
- * loxilb_proxy_tls_handshake_drops_total{reason}). A deadline or an error is
- * logged at warn with the client address, the listener and the time since
- * accept, which is what an operator needs to tell a slow client from a
- * scanner without a packet capture. A peer that closed is logged at debug
- * only: TCP and TLS-hello probes end that way all day. The client address
- * is the one accept() returned (ss): a peer that already reset has none to
- * read back from the socket.
+ * Counted in global_stats.tls_hs_drops[end], or tls_hs_evicted for one cut to
+ * make room at the pending bound (exported as
+ * loxilb_proxy_tls_handshake_drops_total{reason}). A deadline, an error or an
+ * eviction is logged at warn with the client address, the listener and the
+ * time since the accept, which is what an operator needs to tell a slow client
+ * from a scanner without a packet capture. A peer that closed is logged at
+ * debug only: TCP and TLS-hello probes end that way all day. Everything is
+ * passed by value, so a caller can let go of the connection first.
  */
 static void
-proxy_tls_hs_drop(const struct sockaddr_storage *ss, const proxy_map_ent_t *ent,
-                  int end, uint64_t elapsed_ms, const char *err)
+proxy_tls_hs_note(const char *peer, uint32_t lip, uint16_t lport, int end,
+                  uint64_t elapsed_ms, const char *err)
 {
-  char peer[INET6_ADDRSTRLEN] = "?";
   char lis[INET_ADDRSTRLEN] = "?";
-  unsigned pport = 0;
   uint64_t skipped = 0;
 
   if (end < 0 || end >= SP_TLS_HS_END_N) {
     end = SP_TLS_HS_END_ERROR;
   }
-  atomic_fetch_add_explicit(&global_stats.tls_hs_drops[end], 1, memory_order_relaxed);
+  if (end == SP_TLS_HS_END_EVICTED) {
+    atomic_fetch_add_explicit(&global_stats.tls_hs_evicted, 1, memory_order_relaxed);
+  } else {
+    atomic_fetch_add_explicit(&global_stats.tls_hs_drops[end], 1, memory_order_relaxed);
+  }
   if (!sp_tls_hs_log_due(&tls_hs_log_rl[end], (int64_t)time(NULL), &skipped)) {
     return;
   }
-
-  if (ss->ss_family == AF_INET) {
-    const struct sockaddr_in *a = (const struct sockaddr_in *)ss;
-    inet_ntop(AF_INET, &a->sin_addr, peer, sizeof(peer));
-    pport = ntohs(a->sin_port);
-  } else if (ss->ss_family == AF_INET6) {
-    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)ss;
-    inet_ntop(AF_INET6, &a->sin6_addr, peer, sizeof(peer));
-    pport = ntohs(a->sin6_port);
-  }
-  inet_ntop(AF_INET, &ent->key.xip, lis, sizeof(lis));
+  inet_ntop(AF_INET, &lip, lis, sizeof(lis));
 
   if (end == SP_TLS_HS_END_PEER_CLOSED) {
-    log_debug("[TLS_HS] peer=%s:%u listener=%s:%u dropped after %llu ms (%s), %llu more since the last line",
-              peer, pport, lis, ntohs(ent->key.xport), (unsigned long long)elapsed_ms,
+    log_debug("[TLS_HS] peer=%s listener=%s:%u dropped after %llu ms (%s), %llu more since the last line",
+              peer, lis, ntohs(lport), (unsigned long long)elapsed_ms,
               sp_tls_hs_end_name(end), (unsigned long long)skipped);
     return;
   }
-  log_warn("[TLS_HS] peer=%s:%u listener=%s:%u dropped after %llu ms (%s%s%s), %llu more since the last line",
-           peer, pport, lis, ntohs(ent->key.xport), (unsigned long long)elapsed_ms,
+  log_warn("[TLS_HS] peer=%s listener=%s:%u dropped after %llu ms (%s%s%s), %llu more since the last line",
+           peer, lis, ntohs(lport), (unsigned long long)elapsed_ms,
            sp_tls_hs_end_name(end), err && err[0] ? ": " : "", err ? err : "",
            (unsigned long long)skipped);
+}
+
+/* The same for a client leg whose handshake was running on its own. */
+static void
+proxy_tls_hs_note_pfe(const proxy_fd_ent_t *pfe, int end, const char *err)
+{
+  const proxy_map_ent_t *ent = pfe->head;
+
+  proxy_tls_hs_note(pfe->tls_hs_peer[0] ? pfe->tls_hs_peer : "?:0",
+                    ent ? ent->key.xip : 0, ent ? ent->key.xport : 0, end,
+                    proxy_mono_ms() - pfe->tls_hs_accept_ms, err);
+}
+
+/*
+ * Frontend TLS handshakes run off the listener shard.
+ *
+ * The listener shard accepts a client of a TLS listener and publishes it at
+ * once, its handshake not started (proxy_tls_hs_begin). The worker that owns
+ * the leg then drives SSL_accept one step per event of the leg
+ * (proxy_tls_hs_event), never waiting, and completes the leg when the
+ * handshake is done. So the listener shard accepts every listener's clients
+ * at the pace of accept(), and a handshake holds no thread while it waits for
+ * its client. The leg has no receive buffer until then.
+ *
+ * Each such handshake is bounded twice. In time: by its listener's
+ * header-completion deadline (timeoutTcpInspect), counted from the accept and
+ * enforced by the health pass (proxy_tls_hs_deadline_pass). In number: the
+ * waiting ones sit on one FIFO, tls_hs_q, and a new one past
+ * LLB_TLS_HS_MAX_PENDING evicts the one that has waited longest, so new
+ * clients keep being taken.
+ *
+ * Its end is decided once. tls_hs_tok holds the leg's generation + 1, and the
+ * one that takes it -- the worker completing the handshake or seeing the
+ * client go, the health pass at the deadline, the listener shard evicting --
+ * is the only one that counts the end; a taker presents the generation it
+ * dispatched or read, so a shell that has moved on to its next connection is
+ * never taken by mistake. One that loses only stops watching the leg's reads:
+ * the winner's shutdown brings the hangup that tears it down.
+ *
+ * tls_hs_q.lock is a leaf: nothing else is taken under it, nothing is logged
+ * under it. It nests inside PROXY_LOCK (the release) and is taken alone
+ * elsewhere. A leg leaves the queue before its socket is closed (the release
+ * dequeues first), so an fd the evictor shuts under the lock is still the
+ * leg's.
+ *
+ * LLB_TLS_HS_SYNC=1 runs every handshake on the listener shard instead, to
+ * its end or for SP_TLS_HS_SYNC_BUDGET_MS (proxy_ssl_accept), as before this
+ * change; so does a listener that is not TCP or that uses N2 selection.
+ */
+#define SP_HDR_STREAM_TLS_HS (-2)   /* the header clock armed for a handshake */
+
+static sp_tls_hs_q_t tls_hs_q = SP_TLS_HS_Q_INIT(tls_hs_q);
+
+static inline proxy_fd_ent_t *
+tls_hs_pfe_of(sp_tls_hs_link_t *l)
+{
+  return (proxy_fd_ent_t *)((char *)l - offsetof(proxy_fd_ent_t, tls_hs_link));
+}
+
+static int
+proxy_tls_hs_sync_mode(void)
+{
+  static _Atomic int mode = -1;
+  int m = atomic_load_explicit(&mode, memory_order_relaxed);
+
+  if (m < 0) {
+    m = sp_tls_hs_resolve_sync(getenv("LLB_TLS_HS_SYNC"));
+    atomic_store_explicit(&mode, m, memory_order_relaxed);
+    if (m) {
+      log_info("[TLS_HS] LLB_TLS_HS_SYNC=1: TLS handshakes run on the listener shard (%d ms each at most)",
+               SP_TLS_HS_SYNC_BUDGET_MS);
+    }
+  }
+  return m;
+}
+
+static uint32_t
+proxy_tls_hs_max_pending(void)
+{
+  static _Atomic uint32_t cap;
+  uint32_t c = atomic_load_explicit(&cap, memory_order_relaxed);
+
+  if (!c) {
+    c = sp_tls_hs_resolve_max(getenv("LLB_TLS_HS_MAX_PENDING"));
+    atomic_store_explicit(&cap, c, memory_order_relaxed);
+  }
+  return c;
+}
+
+uint64_t
+proxy_tls_hs_pending(void)
+{
+  uint64_t n;
+
+  pthread_mutex_lock(&tls_hs_q.lock);
+  n = tls_hs_q.n;
+  pthread_mutex_unlock(&tls_hs_q.lock);
+  return n;
+}
+
+/* The eviction's take: the oldest leg's token, with its current generation
+ * (a leg on the queue has not been released, so it is still that
+ * connection's). */
+static int
+tls_hs_evict_take(sp_tls_hs_link_t *l, void *ctx)
+{
+  proxy_fd_ent_t *v = tls_hs_pfe_of(l);
+
+  (void)ctx;
+  return sp_tls_hs_tok_take(&v->tls_hs_tok,
+                            atomic_load_explicit(&v->gen, memory_order_acquire));
+}
+
+/* Publish a just-accepted client leg as a handshake in progress. Runs on the
+ * listener shard before the leg is registered with the notifier: from the
+ * registration on, its worker may drive the handshake. */
+static void
+proxy_tls_hs_begin(proxy_fd_ent_t *pfe, uint64_t accept_ms,
+                   const struct sockaddr_storage *peer)
+{
+  uint64_t gen = atomic_load_explicit(&pfe->gen, memory_order_relaxed);
+  sp_tls_hs_link_t *victim;
+  char v_peer[sizeof(pfe->tls_hs_peer)];
+  uint32_t v_lip = 0;
+  uint16_t v_lport = 0;
+  uint64_t v_ms = 0;
+
+  pfe->tls_hs_accept_ms = accept_ms;
+  proxy_tls_hs_peer_text(peer, pfe->tls_hs_peer, sizeof(pfe->tls_hs_peer));
+  sp_tls_hs_tok_set(&pfe->tls_hs_tok, gen);
+  proxy_hdr_arm(pfe, time(NULL), SP_HDR_STREAM_TLS_HS);
+  atomic_store_explicit(&pfe->tls_hs, 1, memory_order_release);
+
+  pthread_mutex_lock(&tls_hs_q.lock);
+  victim = sp_tls_hs_q_evict_locked(&tls_hs_q, proxy_tls_hs_max_pending(),
+                                    tls_hs_evict_take, NULL);
+  if (victim) {
+    proxy_fd_ent_t *v = tls_hs_pfe_of(victim);
+    const proxy_map_ent_t *vent = v->head;
+
+    sp_hdr_disarm(&v->l7_hdr);
+    memcpy(v_peer, v->tls_hs_peer, sizeof(v_peer));
+    v_peer[sizeof(v_peer) - 1] = '\0';
+    v_lip = vent ? vent->key.xip : 0;
+    v_lport = vent ? vent->key.xport : 0;
+    v_ms = proxy_mono_ms() - v->tls_hs_accept_ms;
+    if (v->fd > 0) {
+      shutdown(v->fd, SHUT_RDWR);   /* its worker sees the hangup and tears it down */
+    }
+  }
+  sp_tls_hs_q_push_locked(&tls_hs_q, &pfe->tls_hs_link);
+  pthread_mutex_unlock(&tls_hs_q.lock);
+
+  if (victim) {
+    proxy_tls_hs_note(v_peer[0] ? v_peer : "?:0", v_lip, v_lport,
+                      SP_TLS_HS_END_EVICTED, v_ms, NULL);
+  }
+}
+
+static void
+proxy_tls_hs_dequeue(proxy_fd_ent_t *pfe)
+{
+  pthread_mutex_lock(&tls_hs_q.lock);
+  sp_tls_hs_q_del_locked(&tls_hs_q, &pfe->tls_hs_link);
+  pthread_mutex_unlock(&tls_hs_q.lock);
+}
+
+/* The release of a client leg (proxy_release_fd_ctx): off the queue, and its
+ * token dropped, as nothing is left to count. tls_hs stays set until the
+ * shell is reused, so an event still dispatched to the leg keeps away from
+ * the relay path, which expects a completed session and a receive buffer. */
+void
+proxy_tls_hs_abandon(proxy_fd_ent_t *pfe)
+{
+  proxy_tls_hs_dequeue(pfe);
+  atomic_store_explicit(&pfe->tls_hs_tok, 0, memory_order_release);
+  sp_hdr_disarm(&pfe->l7_hdr);
+}
+
+/*
+ * proxy_tls_hs_established - what a client leg needs from a completed handshake
+ *
+ * Whether kTLS took the socket, the TLS_HS trace event, and the protocol ALPN
+ * chose: an HTTP/2 session for "h2", HTTP/1.1 otherwise (and for plaintext).
+ * Runs where the handshake completed: on the listener shard for a handshake
+ * run there, on the leg's worker otherwise.
+ */
+static void
+proxy_tls_hs_established(proxy_fd_ent_t *pfe)
+{
+  SSL *ssl = pfe->ssl;
+
+  pfe->ktls_enabled = (ssl && ktls_is_active(pfe->fd)) ? 1 : 0;
+
+#ifdef HAVE_HTTP_TRACE
+  // Emit frontend TLS handshake event (for HTTPS→* proxy modes)
+  if (ssl && is_tracing_enabled()) {
+#ifdef HAVE_PROXY_EXTRA_DEBUG
+    log_debug("[TRACE_EVENT_TLS_HS_FRONTEND] fd=%d odir=%d | "
+              "trace_id=%016lx%016lx parent_span=%016lx root_span=%016lx | "
+              "timestamp=%lu flags=0x%02x (TLS_FRONTEND will be set) | "
+              "client_ssl=YES ktls=%d proxy_mode=HTTPS→*",
+              pfe->fd, pfe->odir,
+              pfe->trace_id_hi, pfe->trace_id_lo, pfe->parent_span_id, pfe->root_span_id,
+              get_timestamp_ns(), pfe->trace_flags,
+              pfe->ktls_enabled);
+#endif
+    emit_trace_event(pfe, LXB_EVENT_TLS_HS, 0);
+  }
+#endif
+
+  pfe->protocol_version = 1;
+  if (ssl) {
+    const unsigned char *alpn_proto = NULL;
+    unsigned int alpn_len = 0;
+
+    SSL_get0_alpn_selected(ssl, &alpn_proto, &alpn_len);
+    if (alpn_proto && alpn_len == 2 && memcmp(alpn_proto, "h2", 2) == 0) {
+      if (proxy_check_and_setup_h2(pfe) != 0) {
+        pfe->protocol_version = 1;
+      }
+    }
+  }
+}
+
+/* The handshake of a leg completed on its worker, which took the token. */
+static void
+proxy_tls_hs_complete(int fd, proxy_fd_ent_t *pfe, uint64_t gen)
+{
+  proxy_tls_hs_dequeue(pfe);
+  sp_hdr_disarm(&pfe->l7_hdr);   /* before an HTTP/2 session arms it again */
+  if (pfe_rcvbuf_alloc(pfe)) {
+    log_error("[TLS_HS] fd=%d: no receive buffer for the completed connection", fd);
+    notify_disarm_ent(proxy_struct->ns, fd);
+    shutdown(fd, SHUT_RDWR);
+    return;
+  }
+  if (SSL_version(pfe->ssl) == TLS1_2_VERSION) {
+    int ktls_ret __attribute__((unused)) = ktls_try_offload(pfe->ssl, fd, 0 /* server side */);
+  }
+  ERR_clear_error();
+  atomic_store_explicit(&pfe->tls_hs, 0, memory_order_release);
+  proxy_tls_hs_established(pfe);
+  /* Back to the relay's events. A request sent with the client's Finished is
+   * still in the socket (no read-ahead), so the level-triggered read reports
+   * it on the next round. */
+  sp_notify_arm(proxy_struct->ns, fd, NOTI_TYPE_IN | NOTI_TYPE_HUP, pfe, gen);
+}
+
+int
+proxy_tls_hs_event(int fd, proxy_fd_ent_t *pfe, int type, uint64_t gen)
+{
+  SSL *ssl = pfe->ssl;
+  char errbuf[160] = "";
+  unsigned long queued;
+  int rc, err, sys_errno, end;
+
+  if (type & (NOTI_TYPE_HUP | NOTI_TYPE_ERROR)) {
+    /* The notifier tears the leg down after this callback. */
+    if (sp_tls_hs_tok_take(&pfe->tls_hs_tok, gen)) {
+      sp_hdr_disarm(&pfe->l7_hdr);
+      proxy_tls_hs_note_pfe(pfe, SP_TLS_HS_END_PEER_CLOSED, NULL);
+    }
+    return 0;
+  }
+  if (!ssl || !sp_tls_hs_tok_held(&pfe->tls_hs_tok, gen)) {
+    /* Ended elsewhere (deadline, eviction, release): the hangup is coming. */
+    notify_disarm_ent(proxy_struct->ns, fd);
+    return 0;
+  }
+
+  ERR_clear_error();
+  errno = 0;
+  rc = SSL_accept(ssl);
+  if (rc > 0) {
+    ERR_clear_error();
+    if (!sp_tls_hs_tok_take(&pfe->tls_hs_tok, gen)) {
+      notify_disarm_ent(proxy_struct->ns, fd);
+      return 0;
+    }
+    proxy_tls_hs_complete(fd, pfe, gen);
+    return 0;
+  }
+  sys_errno = errno;
+  err = SSL_get_error(ssl, rc);
+  queued = ERR_peek_error();
+  if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    sp_notify_arm(proxy_struct->ns, fd,
+                  err == SSL_ERROR_WANT_WRITE ? NOTI_TYPE_IN | NOTI_TYPE_OUT | NOTI_TYPE_HUP
+                                              : NOTI_TYPE_IN | NOTI_TYPE_HUP,
+                  pfe, gen);
+    return 0;
+  }
+
+  end = sp_tls_hs_classify(err, sys_errno, queued);
+  if (end == SP_TLS_HS_END_ERROR && queued) {
+    ERR_error_string_n(queued, errbuf, sizeof(errbuf));
+  }
+  ERR_clear_error();
+  if (sp_tls_hs_tok_take(&pfe->tls_hs_tok, gen)) {
+    sp_hdr_disarm(&pfe->l7_hdr);
+    proxy_tls_hs_note_pfe(pfe, end, errbuf);
+  }
+  notify_disarm_ent(proxy_struct->ns, fd);
+  shutdown(fd, SHUT_RDWR);   /* the hangup tears the leg down */
+  return 0;
+}
+
+int
+proxy_tls_hs_deadline_pass(const proxy_map_ent_t *listener, proxy_fd_ent_t *pfe, time_t now)
+{
+  int64_t age;
+
+  if (!proxy_hdr_deadline_expired(listener, pfe, now, &age)) {
+    return 0;
+  }
+  if (!sp_tls_hs_tok_take(&pfe->tls_hs_tok,
+                          atomic_load_explicit(&pfe->gen, memory_order_acquire))) {
+    return 0;
+  }
+  sp_hdr_disarm(&pfe->l7_hdr);
+  proxy_tls_hs_note_pfe(pfe, SP_TLS_HS_END_DEADLINE, NULL);
+  if (pfe->fd > 0) {
+    shutdown(pfe->fd, SHUT_RDWR);   /* its worker sees the hangup */
+  }
+  return 1;
 }
 
 #ifdef HAVE_MTLS
@@ -13400,7 +13738,16 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   // SSL handshake if configured
   /* Read once: a rule taking over a kept listener replaces the context. */
   void *front_ctx = __atomic_load_n(&ent->val.ssl_ctx, __ATOMIC_ACQUIRE);
-  if (front_ctx) {
+  /* A TCP listener's handshake runs on the leg's worker (proxy_tls_hs_begin),
+   * unless LLB_TLS_HS_SYNC=1 or N2 selection keeps it here. */
+  int hs_async = front_ctx && protocol == IPPROTO_TCP &&
+                 pfe->seltype != PROXY_SEL_N2 && !proxy_tls_hs_sync_mode();
+  if (front_ctx && hs_async) {
+    ssl = SSL_new(front_ctx);
+    assert(ssl);
+    SSL_set_fd(ssl, new_sd);
+    SSL_set_accept_state(ssl);
+  } else if (front_ctx) {
 #ifdef HAVE_PROXY_EXTRA_DEBUG
     log_debug("[SSL_HANDSHAKE_START] fd=%d: ssl_ctx=%p, starting SSL_accept", new_sd, front_ctx);
 #endif
@@ -13410,7 +13757,10 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
     int hs_end = SP_TLS_HS_END_ERROR;
     char hs_err[160];
     if (proxy_ssl_accept(ssl, new_sd, accept_ms, &hs_end, hs_err, sizeof(hs_err)) < 0) {
-      proxy_tls_hs_drop(&peer_ss, ent, hs_end, proxy_mono_ms() - accept_ms, hs_err);
+      char hs_peer[64];
+      proxy_tls_hs_peer_text(&peer_ss, hs_peer, sizeof(hs_peer));
+      proxy_tls_hs_note(hs_peer, ent->key.xip, ent->key.xport, hs_end,
+                        proxy_mono_ms() - accept_ms, hs_err);
       SSL_free(ssl);
       close(new_sd);
       ssl = NULL;
@@ -13434,8 +13784,9 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   proxy_log("new accept()", key);
   log_trace("newfd = %d", new_sd);
 
-  // Allocate and initialize new proxy entry
-  npfe1 = pfe_alloc();   /* D2 root fix: pooled pfe shell */
+  // Allocate and initialize new proxy entry. A leg whose handshake is still
+  // to run gets its receive buffer when the handshake completes.
+  npfe1 = hs_async ? pfe_alloc_bare() : pfe_alloc();   /* D2 root fix: pooled pfe shell */
   assert(npfe1);
 
   npfe1->stype = PROXY_SOCK_ACTIVE;
@@ -13477,56 +13828,12 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   if (ai_gw_netid_ifmatch())
     npfe1->l7_in_ifindex = sp_in_ifindex_read(new_sd);
 
-  // Check if kTLS was enabled during SSL_accept
-  if (ssl && ktls_is_active(new_sd)) {
-    npfe1->ktls_enabled = 1;
-  } else {
-    npfe1->ktls_enabled = 0;
-  }
-
-#ifdef HAVE_HTTP_TRACE
-  // Emit frontend TLS handshake event (for HTTPS→* proxy modes)
-  if (ssl && is_tracing_enabled()) {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-    log_debug("[TRACE_EVENT_TLS_HS_FRONTEND] fd=%d odir=%d | "
-              "trace_id=%016lx%016lx parent_span=%016lx root_span=%016lx | "
-              "timestamp=%lu flags=0x%02x (TLS_FRONTEND will be set) | "
-              "client_ssl=YES ktls=%d proxy_mode=HTTPS→*",
-              npfe1->fd, npfe1->odir,
-              npfe1->trace_id_hi, npfe1->trace_id_lo, npfe1->parent_span_id, npfe1->root_span_id,
-              get_timestamp_ns(), npfe1->trace_flags,
-              npfe1->ktls_enabled);
-#endif
-    emit_trace_event(npfe1, LXB_EVENT_TLS_HS, 0);
-  }
-#endif
-
-  // Check ALPN and initialize HTTP/2 session if negotiated
-  if (ssl) {
-    const unsigned char *alpn_proto = NULL;
-    unsigned int alpn_len = 0;
-    SSL_get0_alpn_selected(ssl, &alpn_proto, &alpn_len);
-
-    if (alpn_proto && alpn_len > 0) {
-      char alpn_str[32] = {0};
-      snprintf(alpn_str, sizeof(alpn_str), "%.*s", (int)alpn_len, alpn_proto);
-
-      // Check for HTTP/2
-      if (alpn_len == 2 && memcmp(alpn_proto, "h2", 2) == 0) {
-        if (proxy_check_and_setup_h2(npfe1) != 0) {
-          npfe1->protocol_version = 1;
-        }
-      } else if (alpn_len == 8 && memcmp(alpn_proto, "http/1.1", 8) == 0) {
-        npfe1->protocol_version = 1;
-      } else {
-        npfe1->protocol_version = 1;
-      }
-    } else {
-      npfe1->protocol_version = 1;
-    }
-  } else {
-    // No SSL - must be HTTP/1.1
+  /* kTLS, the TLS_HS trace event and the protocol: for a handshake done
+   * here (or no TLS) now, for one still to run when it completes. */
+  if (hs_async) {
     npfe1->protocol_version = 1;
+  } else {
+    proxy_tls_hs_established(npfe1);
   }
 
   // Initialize session affinity fields
@@ -13642,6 +13949,9 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
    * that was still on the list, the list was cut at that node and finally
    * closed into a cycle every walker spun on under the global lock. */
   npfe1->used++;
+  if (hs_async) {
+    proxy_tls_hs_begin(npfe1, accept_ms, &peer_ss);
+  }
   proxy_conn_list_add(ent, npfe1, "client");
 
   // Register with notification system (with retry for fd mapping)

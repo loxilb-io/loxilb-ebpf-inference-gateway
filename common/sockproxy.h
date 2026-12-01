@@ -180,6 +180,7 @@ void pfe_trace_op(const char *op, void *rule, struct proxy_fd_ent *pfe);
 // rule (0 = default, never "off") live in sockproxy_hdr_deadline.h so a unit
 // can pin them without the proxy object graph.
 #include "sockproxy_hdr_deadline.h"
+#include "sockproxy_tls_hs_q.h"  /* a frontend TLS handshake in progress (proxy_fd_ent members) */
 #include "sockproxy_fc.h"  /* capacity admission: per-pool state and per-request permit */
 #include "sockproxy_resp_head.h"  /* a split HTTP/1.1 response head, kept until whole (proxy_fd_ent member) */
 #include "sockproxy_pool.h"  /* pool lifetime: reference count and the workers' index */
@@ -260,6 +261,7 @@ typedef struct proxy_global_stats {
     _Atomic uint64_t lb_select_failure_shutdown; // non-P/D: selection/connect failed -> raw shutdown, no HTTP error
     _Atomic uint64_t hdr_deadline_drops;         // client connections dropped for not completing their request headers in time
     _Atomic uint64_t tls_hs_drops[3];            // frontend TLS handshakes that did not complete, by enum sp_tls_hs_end
+    _Atomic uint64_t tls_hs_evicted;             // pending frontend TLS handshakes cut to make room at LLB_TLS_HS_MAX_PENDING
     // SGLang P/D dual-dispatch observability (mirrors the failover family above)
     _Atomic uint64_t pd_sg_prefill_abort_decode; // prefill drain-leg failure forced a decode-leg abort
     _Atomic uint64_t pd_sg_decode_close_drain;   // decode-leg failure closed the prefill drain leg
@@ -1193,6 +1195,22 @@ struct proxy_fd_ent {
   uint8_t connect_pp2[28];
   uint32_t connect_deadline_ms;
   uint64_t connect_start_ms;
+
+  /* A frontend TLS handshake still in progress (sockproxy_tls_hs_q.h). The
+   * listener shard accepts and publishes the client leg with tls_hs set; its
+   * owner worker drives SSL_accept from the leg's events and clears tls_hs
+   * when the handshake completes. Whoever ends the handshake first takes
+   * tls_hs_tok (the connection's generation + 1) and is the only one that
+   * counts the end: the worker completing it or seeing the client go, the
+   * health pass cutting it at its deadline, the listener shard evicting it
+   * at the bound. While it waits the leg sits on the pending queue through
+   * tls_hs_link and has no receive buffer. tls_hs_peer is the client as
+   * accepted, "ip:port", for the log. */
+  _Atomic uint8_t tls_hs;
+  _Atomic uint64_t tls_hs_tok;
+  sp_tls_hs_link_t tls_hs_link;
+  uint64_t tls_hs_accept_ms;
+  char tls_hs_peer[56];
 
   /* Response framing on the CLIENT entry.
    *

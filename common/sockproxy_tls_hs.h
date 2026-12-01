@@ -3,8 +3,9 @@
  * Copyright (c) 2026 LoxiLB Authors
  *
  * sockproxy_tls_hs.h — the frontend TLS handshake budget, why a handshake
- * ended, and the rate limit of its log line. Free of project includes so the
- * unit (sockproxy_tls_hs_test.c) runs without the proxy object graph.
+ * ended, and the rate limit of its log line. Free of project includes but its
+ * OpenSSL-free half (sockproxy_tls_hs_q.h), so the unit
+ * (sockproxy_tls_hs_test.c) runs without the proxy object graph.
  */
 #ifndef __SOCKPROXY_TLS_HS_H__
 #define __SOCKPROXY_TLS_HS_H__
@@ -15,6 +16,8 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include "sockproxy_tls_hs_q.h"
+
 #ifndef SP_TLS_HS_SYNC_BUDGET_MS
 #define SP_TLS_HS_SYNC_BUDGET_MS 1000
 #endif
@@ -23,8 +26,10 @@ enum sp_tls_hs_end {
   SP_TLS_HS_END_DEADLINE = 0,
   SP_TLS_HS_END_ERROR = 1,
   SP_TLS_HS_END_PEER_CLOSED = 2,
-  SP_TLS_HS_END_N = 3,
+  SP_TLS_HS_END_EVICTED = 3,
+  SP_TLS_HS_END_N = 4,
 };
+#define SP_TLS_HS_DROPS_N 3
 
 static inline const char *
 sp_tls_hs_end_name(int end)
@@ -33,6 +38,7 @@ sp_tls_hs_end_name(int end)
   case SP_TLS_HS_END_DEADLINE:    return "deadline";
   case SP_TLS_HS_END_ERROR:       return "error";
   case SP_TLS_HS_END_PEER_CLOSED: return "peer_closed";
+  case SP_TLS_HS_END_EVICTED:     return "evicted";
   default:                        return "unknown";
   }
 }

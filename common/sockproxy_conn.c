@@ -1698,6 +1698,14 @@ proxy_delete_entry__(proxy_ent_t *ent, proxy_arg_t *arg, int *mfd,
 void
 proxy_release_fd_ctx(proxy_fd_ent_t *fd_ent, int reset)
 {
+  /* A client leg whose TLS handshake never completed: off the pending queue
+   * first, before its socket is closed below, since the queue's evictor may
+   * shut that socket down while it holds the queue. No close_notify for it:
+   * its SSL object may be in its worker's hands, and it has no session. */
+  int hs_pending = atomic_load_explicit(&fd_ent->tls_hs, memory_order_acquire);
+  if (hs_pending) {
+    proxy_tls_hs_abandon(fd_ent);
+  }
   fd_ent->pd_reply.active = 0; /* queued refusal handles expire by generation */
   proxy_destroy_xmitcache(fd_ent);
   proxy_connect_pending_clear(fd_ent);
@@ -1772,7 +1780,7 @@ proxy_release_fd_ctx(proxy_fd_ent_t *fd_ent, int reset)
   memset(fd_ent->custom_session_header_value, 0, sizeof(fd_ent->custom_session_header_value));
 
   if (fd_ent->ssl) {
-    if (!fd_ent->ssl_err)
+    if (!fd_ent->ssl_err && !hs_pending)
       SSL_shutdown(fd_ent->ssl);
   }
 

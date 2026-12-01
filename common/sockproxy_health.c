@@ -1598,6 +1598,11 @@ check_draining_endpoints(void)
         proxy_fd_ent_t *pfe_next = pfe->next;
         int64_t hdr_age;
         if (pfe->odir == 0 && pfe->fd > 0 && pfe->fd != hd_node->val.main_fd &&
+            atomic_load_explicit(&pfe->tls_hs, memory_order_acquire)) {
+          /* A TLS handshake still in progress: the same deadline, counted
+           * from the accept, and its own count and log. */
+          proxy_tls_hs_deadline_pass(hd_node, pfe, now);
+        } else if (pfe->odir == 0 && pfe->fd > 0 && pfe->fd != hd_node->val.main_fd &&
             proxy_hdr_deadline_expired(hd_node, pfe, now, &hdr_age)) {
           atomic_fetch_add(&global_stats.hdr_deadline_drops, 1);
           log_debug("[TCP_INSPECT] fd=%d: header-completion deadline %ums exceeded "
@@ -1662,6 +1667,8 @@ check_draining_endpoints(void)
 
         if (idle_to_s > 0 &&
             pfe->sse_active == 0 &&         /* do not kill active SSE streams */
+            /* a TLS handshake in progress has its own deadline (above) */
+            !atomic_load_explicit(&pfe->tls_hs, memory_order_acquire) &&
             idle_anchor > 0 &&
             idle_expired) {
           log_debug("[IDLE_TIMEOUT] fd=%d: idle=%lds >= timeout=%us%s, closing connection",
