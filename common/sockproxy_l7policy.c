@@ -769,6 +769,41 @@ l7_route_dispatch(struct proxy_fd_ent *pfe, proxy_map_ent_t *ent,
   return L7_DISPATCH_TERMINATED;
 }
 
+/*
+ * l7_route_verdict — the decision l7_route_dispatch would act on, taken
+ * without acting: nothing is written and no pool is resolved (l7_route_pool
+ * advances the route's cursor). For a request framed on a kept leg, which
+ * has to learn whether it may ride that leg before anything answers it.
+ * L7_DISPATCH_FALLTHROUGH (no policy), L7_DISPATCH_FORWARD (with *fwd_refs
+ * set when the route names members of the pool) or L7_DISPATCH_TERMINATED
+ * (REJECT, REDIRECT, no route matched or an unknown action).
+ */
+int
+l7_route_verdict(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent, int *fwd_refs)
+{
+  l7_decision_t d;
+  int rc;
+
+  if (fwd_refs)
+    *fwd_refs = 0;
+  PROXY_RDLOCK();
+  if (!ent || !ent->has_l7_policy) {
+    PROXY_UNLOCK();
+    return L7_DISPATCH_FALLTHROUGH;
+  }
+  memset(&d, 0, sizeof(d));
+  if (l7_policy_evaluate(pfe, (const l7_route_t *)ent->l7_routes,
+                         ent->n_l7_routes, &d) == 0 && d.kind == L7A_FORWARD) {
+    if (fwd_refs)
+      *fwd_refs = d.u.fwd.n_refs > 0;
+    rc = L7_DISPATCH_FORWARD;
+  } else {
+    rc = L7_DISPATCH_TERMINATED;
+  }
+  PROXY_UNLOCK();
+  return rc;
+}
+
 /* -------------------------------------------------------------------------
  * (CONTEXT) — request header insertion applier.
  *

@@ -122,4 +122,53 @@ ka_leg_reason_str(int reason)
   }
 }
 
+/*
+ * An L7 policy decides every request on its listener, not only the one that
+ * set the leg up. On a listener with a policy each request is framed again at
+ * its boundary, and before it rides the kept leg the policy's verdict on it
+ * (evaluated without answering, l7_route_verdict) says what happens:
+ *
+ *   KA_L7_AS_TODAY  FORWARD to the listener's pool (or no policy): the leg
+ *                   rule above decides, as for any re-framed request.
+ *   KA_L7_RELEASE   FORWARD to members the route names: the leg is released
+ *                   so the endpoint is selected among them.
+ *   KA_L7_ANSWER    REJECT, REDIRECT or no route matched: the policy's answer
+ *                   is written and the connection ends, as on a first request.
+ *   KA_L7_END       the same, or a release, while an earlier request's answer
+ *                   is still owed: nothing is written into that answer and the
+ *                   connection ends as a client half-close does.
+ */
+#define KA_L7_VERDICT_NONE     0   /* no policy on the listener (fall through) */
+#define KA_L7_VERDICT_FORWARD  1
+#define KA_L7_VERDICT_TERMINAL 2   /* REJECT, REDIRECT, no route matched */
+
+#define KA_L7_AS_TODAY 0
+#define KA_L7_RELEASE  1
+#define KA_L7_ANSWER   2
+#define KA_L7_END      3
+
+static inline int
+ka_l7_action(int verdict, int fwd_refs, int owed)
+{
+  if (verdict == KA_L7_VERDICT_TERMINAL)
+    return owed ? KA_L7_END : KA_L7_ANSWER;
+  if (verdict == KA_L7_VERDICT_FORWARD && fwd_refs)
+    return owed ? KA_L7_END : KA_L7_RELEASE;
+  return KA_L7_AS_TODAY;
+}
+
+/*
+ * A client read that carries more than one request: two requests begun in
+ * it, or the end of one and the start of the next (it began inside a request
+ * and a new one starts in it). On a listener with an L7 policy such a read is
+ * refused: the parse phase routes a read by its last request, so the policy
+ * would decide them all by that one. rd_msgs and at_start are the request
+ * framer's view of the read (sockproxy_creq_block.h).
+ */
+static inline int
+ka_read_multi(int rd_msgs, int at_start)
+{
+  return rd_msgs > 1 || (rd_msgs == 1 && !at_start);
+}
+
 #endif /* __SOCKPROXY_KA_LEG_H__ */

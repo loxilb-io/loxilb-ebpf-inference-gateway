@@ -420,6 +420,8 @@ void l7_derive_origin(const l7_origin_scope_t *scope, struct proxy_map_ent *ent,
  */
 int l7_route_dispatch(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
                       struct proxy_epval **tepval_out);
+int l7_route_verdict(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
+                     int *fwd_refs);
 
 /* -------------------------------------------------------------------------
  * (CONTEXT) — request header insertion.

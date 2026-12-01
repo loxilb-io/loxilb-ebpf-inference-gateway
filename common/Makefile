@@ -642,6 +642,11 @@ check_creq_refuse_order:
 	CC="$(CC)" python3 test_creq_owed_latch.py
 	$(MAKE) test_pfec
 
+# An L7 policy decides every request on its listener (mutation-tested).
+.PHONY: check_l7_every_request
+check_l7_every_request:
+	python3 check_l7_every_request.py --self-test
+
 .PHONY: check_deadline_init_order
 check_deadline_init_order:
 	sh ./check_deadline_init_order.sh
