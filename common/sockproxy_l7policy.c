@@ -925,8 +925,10 @@ l7_apply_req_filters(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
    * byte-for-byte what every listener did before trusted ranges existed.
    *
    * Told which ranges our own upstreams occupy, it EXTENDS the chain with the
-   * peer instead, exactly as each hop in a chain extends it, so the backend
-   * and any hop beyond us still see what the upstream recorded. A chain that
+   * peer when the peer is one of them, exactly as each hop in a chain extends
+   * it, so the backend and any hop beyond us still see what the upstream
+   * recorded. A peer outside every range wrote the chain itself: it is
+   * replaced, as at the edge. A chain that
    * will not fit is dropped back to the peer rather than forwarded cut, since
    * a cut chain would move which hop is right-most for the next reader.
    *
@@ -938,6 +940,7 @@ l7_apply_req_filters(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
   if (xff_ip && l7_hdr_value_valid(xff_ip)) {
     char chain[L7_HDR_VALUE_MAX];
     uint8_t n_trusted;
+    int extends;
 
     /* The trusted ranges ride the policy: an attach rewrites them and a
      * detach clears them under the write lock, so they are read under the
@@ -945,10 +948,11 @@ l7_apply_req_filters(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
     PROXY_RDLOCK();
     l7_derive_origin(scope, ent, xff_ip);
     n_trusted = ent->l7_n_trusted_ranges;
+    extends = l7_chain_extends(ent->l7_trusted_ranges, n_trusted, xff_ip);
     PROXY_UNLOCK();
 
     pfe->l7_xff_ntrusted = n_trusted;
-    if (n_trusted > 0 &&
+    if (extends &&
         l7_chain_append_peer(scope ? scope->hops : NULL, xff_ip,
                              chain, sizeof(chain)) > 0 &&
         l7_hdr_value_valid(chain)) {

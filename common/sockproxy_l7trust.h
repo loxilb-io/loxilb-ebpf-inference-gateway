@@ -316,13 +316,24 @@ l7_attribute_origin(const l7_hop_list_t *hops,
   return 0;
 }
 
+/* Whether a listener extends the inbound chain with `peer_ip` (the peer is one
+ * of the upstreams it trusts, so the hops to its left are that upstream's
+ * record) or replaces it with the peer (anyone else wrote the chain). */
+static inline int
+l7_chain_extends(const l7_trusted_range_t *ranges, uint8_t n_ranges,
+                 const char *peer_ip)
+{
+  return n_ranges > 0 && l7_trust_contains(ranges, n_ranges, peer_ip);
+}
+
 /* The whole rule for one listener: which address a request arriving on it came
  * from, given the hops it arrived with and the ranges the listener trusts.
  *
- * A listener told nothing about what sits in front of it does not consult the
- * chain at all - the peer is the origin and no hop was stepped past. Believing
- * a chain a listener cannot vouch for would let whoever sent it choose the
- * answer, so the emptiness of the range set is the whole gate.
+ * Only a peer inside the ranges can vouch for the hops to its left. A listener
+ * told nothing about what sits in front of it, and a peer outside every range,
+ * leave the chain unread - the peer is the origin and no hop was stepped past.
+ * Believing a chain nobody trusted vouches for would let whoever sent it
+ * choose the answer.
  *
  * Returns 1 when the answer came from the chain and 0 when it is the peer. */
 static inline int
@@ -337,7 +348,7 @@ l7_origin_for_listener(const l7_hop_list_t *hops,
     return 0;
   out[0] = '\0';
 
-  if (n_ranges == 0) {
+  if (!l7_chain_extends(ranges, n_ranges, peer_ip)) {
     size_t len = peer_ip ? strlen(peer_ip) : 0;
     if (len > 0 && len < outlen)
       memcpy(out, peer_ip, len + 1);
