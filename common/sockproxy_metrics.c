@@ -163,7 +163,8 @@ proxy_metrics_snapshot_t proxy_get_metrics(void) {
         proxy_fd_ent_t *pfe = node->val.fdlist;
         while (pfe) {
             snapshot.active_connections++;
-            if (pfe->ssl) {
+            /* A leg still in its handshake has no TLS session yet. */
+            if (pfe->ssl && !atomic_load_explicit(&pfe->tls_hs, memory_order_relaxed)) {
                 snapshot.active_ssl_connections++;
             }
             if (pfe->cache_backpressure) {
@@ -337,6 +338,8 @@ proxy_metrics_snapshot_t proxy_get_metrics(void) {
     for (int r = 0; r < 3; r++) {
         snapshot.tls_hs_drops[r] = atomic_load(&global_stats.tls_hs_drops[r]);
     }
+    snapshot.tls_hs_pending = proxy_tls_hs_pending();
+    snapshot.tls_hs_evicted = atomic_load(&global_stats.tls_hs_evicted);
 
     return snapshot;
 }

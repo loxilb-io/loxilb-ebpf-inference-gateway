@@ -20,6 +20,18 @@
  *   T5  (threads, built with TSan too) several threads ending handshakes in
  *       the same second: exactly one logs, and every other one is counted
  *       as held back.
+ *   T6  the token that decides how a handshake ends: taken once; never by a
+ *       taker that presents another generation, so a shell that moved on to
+ *       its next connection is not taken for its previous one; a fresh
+ *       shell's generation 0 still makes a token (1).
+ *   T7  (threads, TSan too) the worker, the health pass and the evictor
+ *       taking the same tokens at once: exactly one wins each.
+ *   T8  the pending queue: FIFO order, a leg removed twice is removed once,
+ *       and at the bound the evictor drops the legs whose end is already
+ *       decided and takes the oldest one still waiting, so the queue never
+ *       holds more than the bound.
+ *   T9  the settings: LLB_TLS_HS_MAX_PENDING (0, negative, garbage: the
+ *       default; a value past the limit: the limit) and LLB_TLS_HS_SYNC.
  *
  * Build + run: make test_tlshs (ASan + UBSan, then TSan).
  */
@@ -90,8 +102,11 @@ t2_classify(void)
         "a callback asking to retry: error");
   CHECK(strcmp(sp_tls_hs_end_name(SP_TLS_HS_END_DEADLINE), "deadline") == 0 &&
         strcmp(sp_tls_hs_end_name(SP_TLS_HS_END_ERROR), "error") == 0 &&
-        strcmp(sp_tls_hs_end_name(SP_TLS_HS_END_PEER_CLOSED), "peer_closed") == 0,
+        strcmp(sp_tls_hs_end_name(SP_TLS_HS_END_PEER_CLOSED), "peer_closed") == 0 &&
+        strcmp(sp_tls_hs_end_name(SP_TLS_HS_END_EVICTED), "evicted") == 0,
         "the reason names are the metric labels");
+  CHECK(SP_TLS_HS_DROPS_N == 3 && SP_TLS_HS_END_EVICTED == SP_TLS_HS_DROPS_N,
+        "evicted is counted apart from the three drops of the snapshot array");
 }
 
 /* One SSL_accept on the server end of a socketpair, after the client end
@@ -209,6 +224,185 @@ t5_threads(void)
         "the next line carries every one held back");
 }
 
+static void
+t6_token(void)
+{
+  _Atomic uint64_t tok = 0;
+
+  printf("T6 token\n");
+  sp_tls_hs_tok_set(&tok, 0);
+  CHECK(atomic_load(&tok) == 1, "a fresh shell (generation 0) holds token 1");
+  CHECK(sp_tls_hs_tok_held(&tok, 0), "held for its generation");
+  CHECK(!sp_tls_hs_tok_take(&tok, 7), "another generation does not take it");
+  CHECK(atomic_load(&tok) == 1, "and leaves it");
+  CHECK(sp_tls_hs_tok_take(&tok, 0), "its generation takes it");
+  CHECK(!sp_tls_hs_tok_take(&tok, 0), "once");
+  CHECK(!sp_tls_hs_tok_held(&tok, 0), "then it is gone");
+  /* The shell is reused: the next connection has generation 1. */
+  sp_tls_hs_tok_set(&tok, 1);
+  CHECK(!sp_tls_hs_tok_take(&tok, 0), "the previous connection's taker cannot take the next one's");
+  CHECK(sp_tls_hs_tok_take(&tok, 1), "the next connection's own taker can");
+}
+
+#define T7_TOKENS 20000
+#define T7_TAKERS 3
+
+static _Atomic uint64_t t7_tok[T7_TOKENS];
+static _Atomic uint64_t t7_wins[T7_TOKENS];
+
+static void *
+t7_taker(void *arg)
+{
+  (void)arg;
+  for (int i = 0; i < T7_TOKENS; i++) {
+    if (sp_tls_hs_tok_take(&t7_tok[i], (uint64_t)i)) {
+      atomic_fetch_add(&t7_wins[i], 1);
+    }
+  }
+  return NULL;
+}
+
+static void
+t7_race(void)
+{
+  pthread_t th[T7_TAKERS];
+  int once = 1;
+
+  printf("T7 takers racing\n");
+  for (int i = 0; i < T7_TOKENS; i++) {
+    sp_tls_hs_tok_set(&t7_tok[i], (uint64_t)i);
+  }
+  for (int i = 0; i < T7_TAKERS; i++) {
+    pthread_create(&th[i], NULL, t7_taker, NULL);
+  }
+  for (int i = 0; i < T7_TAKERS; i++) {
+    pthread_join(th[i], NULL);
+  }
+  for (int i = 0; i < T7_TOKENS; i++) {
+    once = once && atomic_load(&t7_wins[i]) == 1;
+  }
+  CHECK(once, "every token taken exactly once");
+}
+
+struct t8_leg {
+  sp_tls_hs_link_t link;
+  _Atomic uint64_t tok;
+  uint64_t gen;
+  int id;
+};
+
+static int
+t8_take(sp_tls_hs_link_t *l, void *ctx)
+{
+  struct t8_leg *g = (struct t8_leg *)((char *)l - offsetof(struct t8_leg, link));
+
+  (void)ctx;
+  return sp_tls_hs_tok_take(&g->tok, g->gen);
+}
+
+static int
+t8_id(sp_tls_hs_link_t *l)
+{
+  return l ? ((struct t8_leg *)((char *)l - offsetof(struct t8_leg, link)))->id : -1;
+}
+
+static void
+t8_reset(struct t8_leg *g, int n)
+{
+  memset(g, 0, sizeof(*g) * (size_t)n);
+  for (int i = 0; i < n; i++) {
+    g[i].id = i;
+    g[i].gen = 10 + (uint64_t)i;
+    sp_tls_hs_tok_set(&g[i].tok, g[i].gen);
+  }
+}
+
+static void
+t8_queue(void)
+{
+  sp_tls_hs_q_t q = SP_TLS_HS_Q_INIT(q);
+  struct t8_leg g[6];
+  sp_tls_hs_link_t *v;
+  int over = 0;
+
+  printf("T8 pending queue\n");
+  t8_reset(g, 6);
+  for (int i = 0; i < 4; i++) {
+    sp_tls_hs_q_push_locked(&q, &g[i].link);
+  }
+  sp_tls_hs_q_push_locked(&q, &g[0].link);
+  CHECK(q.n == 4, "four waiting; pushing a listed leg again adds nothing");
+  CHECK(t8_id(q.head.next) == 0 && t8_id(q.head.prev) == 3, "oldest first, newest last");
+  sp_tls_hs_q_del_locked(&q, &g[2].link);
+  sp_tls_hs_q_del_locked(&q, &g[2].link);
+  CHECK(q.n == 3 && !g[2].link.listed, "a leg removed twice is removed once");
+  CHECK(t8_id(q.head.next->next) == 1 && t8_id(q.head.next->next->next) == 3,
+        "the others keep their order");
+
+  v = sp_tls_hs_q_evict_locked(&q, 4, t8_take, NULL);
+  CHECK(v == NULL && q.n == 3, "under the bound nothing is evicted");
+
+  /* Leg 0, the oldest, has ended elsewhere: dropping it makes the room. */
+  sp_tls_hs_tok_take(&g[0].tok, g[0].gen);
+  v = sp_tls_hs_q_evict_locked(&q, 3, t8_take, NULL);
+  CHECK(v == NULL && q.n == 2 && !g[0].link.listed && g[1].link.listed,
+        "at the bound, a decided leg at the head is dropped and nothing waiting is cut");
+
+  v = sp_tls_hs_q_evict_locked(&q, 2, t8_take, NULL);
+  CHECK(t8_id(v) == 1 && q.n == 1 && !g[1].link.listed,
+        "at the bound with every leg waiting, the oldest is evicted");
+  CHECK(!sp_tls_hs_tok_held(&g[1].tok, g[1].gen), "and its token is taken");
+
+  /* [3 4 5], 3 and 4 decided: both dropped, then 5 evicted. */
+  sp_tls_hs_q_push_locked(&q, &g[4].link);
+  sp_tls_hs_q_push_locked(&q, &g[5].link);
+  sp_tls_hs_tok_take(&g[3].tok, g[3].gen);
+  sp_tls_hs_tok_take(&g[4].tok, g[4].gen);
+  v = sp_tls_hs_q_evict_locked(&q, 1, t8_take, NULL);
+  CHECK(t8_id(v) == 5 && q.n == 0, "decided legs are dropped until a waiting one is evicted");
+
+  /* [0 1], both decided: dropped, nothing evicted. */
+  t8_reset(g, 6);
+  sp_tls_hs_q_push_locked(&q, &g[0].link);
+  sp_tls_hs_q_push_locked(&q, &g[1].link);
+  sp_tls_hs_tok_take(&g[0].tok, g[0].gen);
+  sp_tls_hs_tok_take(&g[1].tok, g[1].gen);
+  v = sp_tls_hs_q_evict_locked(&q, 1, t8_take, NULL);
+  CHECK(v == NULL && q.n == 0 && q.head.next == &q.head,
+        "every leg decided: all dropped, none evicted, the queue empty");
+
+  t8_reset(g, 6);
+  for (int i = 0; i < 6; i++) {
+    sp_tls_hs_q_evict_locked(&q, 3, t8_take, NULL);
+    sp_tls_hs_q_push_locked(&q, &g[i].link);
+    over = over || q.n > 3;
+  }
+  CHECK(!over && q.n == 3 && t8_id(q.head.next) == 3 && t8_id(q.head.prev) == 5,
+        "six through a bound of three: never more than three, the newest three kept");
+  CHECK(!sp_tls_hs_tok_held(&g[0].tok, g[0].gen) && !sp_tls_hs_tok_held(&g[2].tok, g[2].gen) &&
+        sp_tls_hs_tok_held(&g[3].tok, g[3].gen),
+        "the three evicted lost their tokens, the kept ones did not");
+}
+
+static void
+t9_settings(void)
+{
+  char big[32];
+
+  printf("T9 settings\n");
+  snprintf(big, sizeof(big), "%u", SP_TLS_HS_MAX_PENDING_LIMIT + 1);
+  CHECK(sp_tls_hs_resolve_max(NULL) == SP_TLS_HS_MAX_PENDING_DEFAULT, "unset: the default");
+  CHECK(sp_tls_hs_resolve_max("") == SP_TLS_HS_MAX_PENDING_DEFAULT, "empty: the default");
+  CHECK(sp_tls_hs_resolve_max("0") == SP_TLS_HS_MAX_PENDING_DEFAULT, "0: the default, never unbounded");
+  CHECK(sp_tls_hs_resolve_max("-5") == SP_TLS_HS_MAX_PENDING_DEFAULT, "negative: the default");
+  CHECK(sp_tls_hs_resolve_max("12x") == SP_TLS_HS_MAX_PENDING_DEFAULT, "garbage: the default");
+  CHECK(sp_tls_hs_resolve_max("256") == 256, "a value is taken as given");
+  CHECK(sp_tls_hs_resolve_max(big) == SP_TLS_HS_MAX_PENDING_LIMIT, "past the limit: the limit");
+  CHECK(sp_tls_hs_resolve_sync("1") && !sp_tls_hs_resolve_sync("0") &&
+        !sp_tls_hs_resolve_sync(NULL) && !sp_tls_hs_resolve_sync("yes"),
+        "LLB_TLS_HS_SYNC is on only for 1");
+}
+
 int
 main(void)
 {
@@ -219,6 +413,10 @@ main(void)
   t3_real_openssl();
   t4_rate_limit();
   t5_threads();
+  t6_token();
+  t7_race();
+  t8_queue();
+  t9_settings();
   if (g_failures) {
     printf("FAILED: %d\n", g_failures);
     return 1;

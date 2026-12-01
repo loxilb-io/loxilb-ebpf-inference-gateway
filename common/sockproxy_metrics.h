@@ -260,9 +260,16 @@ typedef struct proxy_metrics_snapshot {
      * [0] deadline, [1] error, [2] peer closed (enum sp_tls_hs_end).
      * TAIL-APPEND ONLY — same three-way lockstep contract as the blocks above. */
     uint64_t tls_hs_drops[3];
+
+    /* Frontend TLS handshakes waiting now (a gauge: the pending queue), and
+     * the ones cut to make room at its bound, LLB_TLS_HS_MAX_PENDING (a
+     * counter). TAIL-APPEND ONLY — same three-way lockstep contract as the
+     * blocks above. */
+    uint64_t tls_hs_pending;
+    uint64_t tls_hs_evicted;
 } proxy_metrics_snapshot_t;
 
-_Static_assert(sizeof(proxy_metrics_snapshot_t) == 6120,
+_Static_assert(sizeof(proxy_metrics_snapshot_t) == 6136,
                "proxy_metrics_snapshot_t ABI: keep C, Go and stub mirrors aligned");
 
 /* =========================================================================
