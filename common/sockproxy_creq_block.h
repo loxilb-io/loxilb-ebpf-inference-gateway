@@ -37,6 +37,8 @@
 
 #include <stdint.h>
 
+#include "llhttp.h"
+
 typedef struct creq_block {
   uint8_t open;       /* a request's first byte has been framed and its last has not */
   uint8_t at_start;   /* the read being framed began between two requests */
@@ -165,6 +167,43 @@ creq_block_route_gate(const creq_block_t *b, int fresh)
   if (b->in_head)
     return CREQ_ROUTE_WAIT;
   return CREQ_ROUTE_PARSE;
+}
+
+/* What the read loop does with a client read, from the framer's verdict on
+ * it (creq_feed). A read the framer refuses is a request the gateway cannot
+ * frame; relaying it would hand the backend bytes no rule, policy or header
+ * edit of the gateway has seen, so it is refused before any of it is
+ * relayed. Two streams keep the raw relay: a connection switched by a 101
+ * (the framer is paused and does not frame the read), and a stream that was
+ * not HTTP from its first byte - no request framed on the connection and no
+ * method at its start - unless the listener carries an L7 policy, whose
+ * every request has to be checked; there it is closed.
+ *
+ *   err             the framer's verdict on the read
+ *   framed          the connection has framed a request, this read included
+ *   not_http        the stream was already relayed as not HTTP
+ *   policy_listener the listener carries an L7 policy */
+#define CREQ_RELAY  0  /* relay the read */
+#define CREQ_REFUSE 1  /* a request that cannot be framed: 400 and the close */
+#define CREQ_CLOSE  2  /* not HTTP on a listener with an L7 policy: close, write nothing */
+
+static inline int
+creq_framing_verdict(int err, int framed, int not_http, int policy_listener)
+{
+  if (not_http)
+    return CREQ_RELAY;
+  switch (err) {
+  case HPE_OK:
+  case HPE_PAUSED:
+  case HPE_PAUSED_UPGRADE:
+  case HPE_PAUSED_H2_UPGRADE:
+    return CREQ_RELAY;
+  default:
+    break;
+  }
+  if (err == HPE_INVALID_METHOD && !framed)
+    return policy_listener ? CREQ_CLOSE : CREQ_RELAY;
+  return CREQ_REFUSE;
 }
 
 /* The header clock while the gate waits. The routing parser has not begun

@@ -368,7 +368,7 @@ static int handle_resp_body(llhttp_t *parser, const char *at, size_t length);
 static int handle_resp_message_complete(llhttp_t *parser);
 static void proxy_sse_activate(proxy_fd_ent_t *pfe);
 static void cresp_feed(proxy_fd_ent_t *client, const void *msg, size_t len);
-static void creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len);
+static enum llhttp_errno creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len);
 static void cresp_note_backend_eof(proxy_fd_ent_t *client);
 static int sp_answer_ended_by_eof(proxy_fd_ent_t *client);
 static int pd_decode_eof_keeps_client(proxy_fd_ent_t *leg,
@@ -12688,13 +12688,13 @@ creq_parser_init(proxy_fd_ent_t *pfe)
  * test_h1_route_gate.c copies this function's framer lines (begin, execute,
  * on an error re-init and read_end(0), else read_end(1), and the buffer-start
  * latch): a change here is a change there. */
-static void
+static enum llhttp_errno
 creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
 {
   enum llhttp_errno rerr;
 
   if (!client || len == 0) {
-    return;
+    return HPE_OK;
   }
   if (!client->creq_parser_inited) {
     creq_parser_init(client);
@@ -12710,7 +12710,7 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
      * the other protocol's, and no read is a header block any more. */
     atomic_store_explicit(&client->creq_framing_lost, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 0);
-    return;
+    return HPE_PAUSED_UPGRADE;
   }
   rerr = llhttp_execute(&client->creq_parser, (const char *)msg, len);
   if (rerr == HPE_PAUSED_UPGRADE) {
@@ -12719,17 +12719,18 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
      * the answer. */
     atomic_store_explicit(&client->h1_upgrade_asked, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 1);
-    return;
+    return rerr;
   }
   if (rerr != HPE_OK && rerr != HPE_PAUSED) {
-    log_debug("[CREQ_FRAMING] fd=%d llhttp err=%d (%s) — relay unaffected, framer reset",
+    log_debug("[CREQ_FRAMING] fd=%d llhttp err=%d (%s) — framer reset",
               client->fd, rerr, llhttp_errno_name(rerr));
     creq_parser_init(client);
     atomic_store_explicit(&client->creq_framing_lost, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 0);
-    return;
+    return rerr;
   }
   creq_block_read_end(&client->creq_blk, 1);
+  return rerr;
 }
 
 /* A response that answers the request. 101 ends HTTP on the connection, so it
@@ -14894,6 +14895,64 @@ proxy_backend_connect_event(int fd, proxy_fd_ent_t *pfe, int type)
   }
   return 0;
 }
+/* A client read the request framer refused (creq_framing_verdict), acted on
+ * before any byte of it is relayed. Returns -1 when the connection is torn
+ * down, 1 when it is kept for an answer it is still owed.
+ *
+ * CREQ_CLOSE: not HTTP, on a listener with an L7 policy - nothing to answer.
+ * CREQ_REFUSE: a request that cannot be framed. With an earlier request's
+ * answer still owed nothing is written into it: the read is dropped (the
+ * requests it framed were never forwarded, so the count goes back to where
+ * the read began) and nothing more is read from the client (ai_gw_denied):
+ * the connection is held until the owed answer is out where the hold applies,
+ * and closed at once elsewhere, cutting that answer. With
+ * nothing owed the client gets the 400 and the close. `fwd_before` is the
+ * count of requests framed before the read. */
+static int
+sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
+                     uint32_t fwd_before)
+{
+  /* The AI branch of the parse phase answers the same event with the same
+   * text (smuggle_400 there). */
+  static const char smuggle_400[] =
+    "HTTP/1.1 400 Bad Request\r\n"
+    "Content-Type: application/json\r\n"
+    "Connection: close\r\n"
+    "\r\n"
+    "{\"error\":\"bad_request\",\"message\":\"unparseable or "
+    "ambiguously framed request refused before admission\"}\r\n";
+
+  if (verdict == CREQ_CLOSE) {
+    log_debug("[CREQ_REFUSE] fd=%d not HTTP on a listener with an L7 policy "
+              "(llhttp err=%d): closed", pfe->fd, err);
+    shutdown(pfe->fd, SHUT_RDWR);
+    return -1;
+  }
+  if (fwd_before >
+      atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed)) {
+    atomic_store_explicit(&pfe->cresp_forwarded, fwd_before,
+                          memory_order_relaxed);
+    log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d) "
+              "while an answer is owed: nothing written, nothing more read",
+              pfe->fd, err);
+    pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */
+    if (sp_client_eof_keep(pfe))
+      return 1;
+    shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */
+    return -1;
+  }
+  log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d): 400",
+            pfe->fd, err);
+  if (sp_mcp_enabled(pfe))
+    return sp_mcp_h1_refuse(pfe, 400);
+  proxy_note_local_refusal(pfe, 400);
+  proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
+  sp_raw_refusal_write(pfe, smuggle_400, sizeof(smuggle_400) - 1,
+                       MSG_NOSIGNAL, AI_GW_STAGE_FRAMING);
+  shutdown(pfe->fd, SHUT_RDWR);
+  return -1;
+}
+
 
 /*
  * handle_client_data - Process data from active client connections
@@ -15203,7 +15262,22 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * already up and no gate re-arm, requests 2..N never reach it. H/2 carries
        * its own framing and is counted by nghttp2, not here. */
       if (!pfe->h2_session && rc > 0) {
-        creq_feed(pfe, (char *)pfe->rcvbuf + pfe->rcv_off, (size_t)rc);
+        uint32_t fwd_before = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+        enum llhttp_errno ferr = creq_feed(pfe, (char *)pfe->rcvbuf + pfe->rcv_off, (size_t)rc);
+        /* A request the framer refuses is refused here, before the parse
+         * phase and the relay: no byte of it reaches a backend. */
+        int framed = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed) > 0;
+        int fv = creq_framing_verdict(ferr, framed, pfe->creq_not_http,
+                                      l7_policy_on((proxy_map_ent_t *)pfe->head));
+        /* A stream relayed as not HTTP stays so, whatever its later bytes
+         * look like. */
+        if (fv == CREQ_RELAY && !framed && ferr == HPE_INVALID_METHOD)
+          pfe->creq_not_http = 1;
+        if (fv != CREQ_RELAY) {
+          if (sp_h1_framing_refuse(pfe, fv, ferr, fwd_before) > 0)
+            goto burst_break;
+          return -1;
+        }
       }
 
       // Week 3: Check if this is HTTP/2 connection

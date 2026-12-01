@@ -634,6 +634,14 @@ check_local_answers:
 	sh ./check_local_answers.sh
 	sh ./check_local_answers_mutations.sh
 
+# A request the framer refuses is refused before any byte of it is relayed;
+# nothing is written into an answer still owed (mutation-tested).
+.PHONY: check_creq_refuse_order
+check_creq_refuse_order:
+	python3 check_creq_refuse_order.py --self-test
+	CC="$(CC)" python3 test_creq_owed_latch.py
+	$(MAKE) test_pfec
+
 .PHONY: check_deadline_init_order
 check_deadline_init_order:
 	sh ./check_deadline_init_order.sh

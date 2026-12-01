@@ -173,6 +173,12 @@ mut sockproxy_http.c '          memset(&pfe->prefix_key, 0, sizeof(pfe->prefix_k
           sp_raw_status_write(pfe, smuggle_400, 0, MSG_NOSIGNAL);'
 expect "rule 1b: a second raw write of the smuggling 400, farther than 12 lines from its record" "sockproxy_http.c:handle_client_data:raw:smuggle_400"
 
+fresh
+mut sockproxy_http.c '  proxy_note_local_refusal(pfe, 400);
+  proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
+' ''
+expect "rule 1b: the framing refusal writes its 400 unrecorded" "sockproxy_http.c:sp_h1_framing_refuse:raw:smuggle_400"
+
 # Rule 2: a local answer never samples TTFB.
 fresh
 mut sockproxy_http.c 'return proxy_note_response_(pfe, status, 0);' 'return proxy_note_response_(pfe, status, 1);'
