@@ -164,12 +164,49 @@ test_previous_user_is_unreachable(void)
   free(raw);
 }
 
+/* A client refused while an earlier answer was owed is latched: nothing more
+ * is read from it (ai_gw_denied). Its shell goes back to the pool like any
+ * other, and the next client that takes it must be read and served as usual:
+ * the latch and the refusal's companion state do not carry over. */
+static void
+test_latched_shell_is_not_latched_for_its_next_user(void)
+{
+  proxy_fd_ent_t *pfe = calloc(1, sizeof(proxy_fd_ent_t));
+
+  if (!pfe) {
+    printf("Bail out! out of memory\n");
+    exit(1);
+  }
+  CHECK(offsetof(proxy_fd_ent_t, ai_gw_denied) < PFE_SKIP_OFF ||
+        offsetof(proxy_fd_ent_t, ai_gw_denied) >= PFE_SKIP_END,
+        "the read latch lies outside the skipped span");
+
+  /* As the refusal leaves it: latched, an answer owed, bytes gathered. */
+  pfe->fd = 70;
+  pfe->ai_gw_denied = 1;
+  pfe->rcv_off = 9;
+  atomic_store_explicit(&pfe->cresp_forwarded, 2, memory_order_relaxed);
+  atomic_store_explicit(&pfe->cresp_completed, 1, memory_order_relaxed);
+
+  pfe_clear(pfe);
+
+  CHECK(pfe->ai_gw_denied == 0,
+        "the next client of a latched shell is not latched");
+  CHECK(pfe->rcv_off == 0 &&
+        atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed) == 0 &&
+        atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) == 0,
+        "and owes no answer and holds no gathered bytes");
+
+  free(pfe);
+}
+
 int
 main(void)
 {
   test_layout();
   test_clears_around_the_span();
   test_previous_user_is_unreachable();
+  test_latched_shell_is_not_latched_for_its_next_user();
 
   printf("\n1..%d\n", checks);
   if (failures) {
