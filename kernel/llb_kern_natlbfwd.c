@@ -230,27 +230,39 @@ dp_do_nat(void *ctx, struct xfi *xf)
     }
   }
 
-  if (act->ca.act_type == DP_SET_SNAT || 
+  if (act->ca.act_type == DP_SET_SNAT ||
       act->ca.act_type == DP_SET_DNAT) {
-    sel = dp_sel_nat_ep(ctx, xf, act);
+    int at_limit = 0;
 
     /* Octavia connectionLimit gate: refuse-by-drop at SYN time.
      * act->conn_limit == 0 means unlimited (legacy / back-compat). The live per-rule
      * concurrent-connection count (conc_conns) lives in the rule-index-keyed nat_ep_map
      * and is maintained selector-agnostically on CT-create/teardown (llb_kern_ct.c). When
-     * it has reached the configured ceiling, force sel = -1 so control falls into the no-EP
+     * it has reached the configured ceiling, sel stays -1 so control falls into the no-EP
      * refuse branch below (xf->pm.nf = 0): the SYN is not NAT'd, not forwarded, and NO CT is
      * created — so conc_conns is NOT incremented for the refused SYN and the N in-flight
      * connections are untouched. A slot frees on the next CT-teardown decrement. This is the
- * SAME live count the stats active_connections endpoint reads. */
+     * SAME live count the stats active_connections endpoint reads.
+     *
+     * The gate comes before the endpoint is selected, and a refused SYN selects none. A
+     * selector takes something for the SYN it picks an endpoint for: least-connections
+     * counts a session on that endpoint (active_sess), round robin moves its hint on. A
+     * refused SYN creates no CT, so no teardown gives that back. Selected first, each
+     * refused SYN, and each retransmission of it, left a session no connection holds:
+     * least-connections saw that endpoint busier than it was until user space next
+     * compared the rule with its connections and corrected the count. */
+    sel = (uint16_t)(-1);
     if (act->conn_limit != 0) {
       __u32 climit_key = act->ca.cidx;
       struct dp_nat_epacts *cepa = bpf_map_lookup_elem(&nat_ep_map, &climit_key);
       if (cepa != NULL && cepa->conc_conns >= act->conn_limit) {
-        sel = (uint16_t)(-1);
+        at_limit = 1;
         BPF_TRACE_PRINTK("[NAT] conn-limit hit: conc=%u limit=%u",
                          cepa->conc_conns, act->conn_limit);
       }
+    }
+    if (!at_limit) {
+      sel = dp_sel_nat_ep(ctx, xf, act);
     }
 
     xf->nm.dsr = act->ca.oaux ? 1: 0;
