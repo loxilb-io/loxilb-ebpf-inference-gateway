@@ -58,6 +58,9 @@ def check(src):
     end = h.find('if (ka_l7 == KA_L7_END) {')
     if end < 0 or 'l7_route_dispatch' in h[end:h.find('int ka_keep', end)]:
         errs.append('an answer is written while one is owed')
+    ow = h.find('int l7_owed =')
+    if ow < 0 or 'sp_client_tx_queued(pfe)' not in h[ow:h.find(';', ow)]:
+        errs.append('a policy answer does not count client-bound bytes still queued as an answer owed')
     m = h.find('ka_read_multi(pfe->creq_blk.rd_msgs')
     if m < 0 or 'sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before)' not in h[m:m + 300]:
         errs.append('the multi-request refusal does not go through sp_h1_framing_refuse')
@@ -83,6 +86,7 @@ MUTATIONS = {
     'owed policy end not latched': ('  pfe->rcv_off = 0;\n  pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */\n',
                                     '  pfe->rcv_off = 0;\n'),
     'owed policy end, no hold: left open': ('  shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */\n  return -1;\n}', '  return -1;\n}'),
+    'queued answer bytes not counted as owed': (' ||\n                              sp_client_tx_queued(pfe);', ';'),
     'multi refusal answered elsewhere': ('          if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)', '          if (0)'),
 }
 
