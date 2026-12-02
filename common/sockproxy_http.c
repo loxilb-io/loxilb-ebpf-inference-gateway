@@ -16108,7 +16108,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 int l7_v = l7_route_verdict(pfe, (proxy_map_ent_t *)pfe->head, &l7_refs);
                 uint32_t l7_fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
                 int l7_owed = l7_fwd > atomic_load_explicit(&pfe->cresp_completed,
-                                                            memory_order_relaxed) + 1;
+                                                            memory_order_relaxed) + 1 ||
+                              sp_client_tx_queued(pfe);
                 ka_l7 = ka_l7_action(l7_v == L7_DISPATCH_TERMINATED ? KA_L7_VERDICT_TERMINAL :
                                      l7_v == L7_DISPATCH_FORWARD ? KA_L7_VERDICT_FORWARD :
                                      KA_L7_VERDICT_NONE, l7_refs, l7_owed);
