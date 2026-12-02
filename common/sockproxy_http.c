@@ -14895,6 +14895,20 @@ proxy_backend_connect_event(int fd, proxy_fd_ent_t *pfe, int type)
   }
   return 0;
 }
+/* Bytes of an earlier answer still queued for the client in the gateway (its
+ * transmit cache, or a drain in progress): a status line written now would
+ * overtake them and the close would cut them, so an answer is still owed. */
+static int
+sp_client_tx_queued(proxy_fd_ent_t *pfe)
+{
+  int q;
+
+  PROXY_ENT_LOCK(pfe);
+  q = pfe->cache_head != NULL || pfe->cache_draining;
+  PROXY_ENT_UNLOCK(pfe);
+  return q;
+}
+
 /* A client read the request framer refused (creq_framing_verdict), acted on
  * before any byte of it is relayed. Returns -1 when the connection is torn
  * down, 1 when it is kept for an answer it is still owed.
@@ -14929,7 +14943,8 @@ sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
     return -1;
   }
   if (fwd_before >
-      atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed)) {
+      atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) ||
+      sp_client_tx_queued(pfe)) {
     atomic_store_explicit(&pfe->cresp_forwarded, fwd_before,
                           memory_order_relaxed);
     log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d) "
@@ -14943,6 +14958,12 @@ sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
   }
   log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d): 400",
             pfe->fd, err);
+  /* Refused before its message begin: the earlier request's ID is forgotten
+   * as a begin with nothing owed forgets it, so this refusal is not recorded
+   * under it. Nothing is owed here (the owed case returned above), and the
+   * framer began this request at its first byte, whatever that byte was, so
+   * rid_prev_owed is this request's. */
+  proxy_request_id_request_begin(pfe);
   if (sp_mcp_enabled(pfe))
     return sp_mcp_h1_refuse(pfe, 400);
   proxy_note_local_refusal(pfe, 400);

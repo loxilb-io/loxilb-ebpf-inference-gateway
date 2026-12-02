@@ -431,6 +431,12 @@ test_framing_verdict(void)
         "bytes after a request that said Connection: close are refused");
   CHECK(V("HELLO-NOT-HTTP \x00\x01\r\n", 0) == CREQ_RELAY, "a stream that is not HTTP from its first byte is relayed (no L7 policy)");
   CHECK(V("HELLO-NOT-HTTP \x00\x01\r\n", 1) == CREQ_CLOSE, "and closed, nothing written, on a listener with an L7 policy");
+  CHECK(V("GET /a HTTP/1.1\r\nHost: a\r\n\r\nXYZ /b HTTP/1.1\r\n\r\n", 0) == CREQ_REFUSE,
+        "a complete request and an unframeable one in one read are refused whole: the first is not relayed");
+  CHECK(creq_framing_verdict(HPE_OK, 0, 1, 1) == CREQ_CLOSE,
+        "a stream already relayed as not HTTP is closed once its listener has an L7 policy");
+  CHECK(creq_framing_verdict(HPE_OK, 0, 1, 0) == CREQ_RELAY,
+        "and keeps its relay on a listener without one");
   CHECK(V("\x16\x03\x01\x00\x10", 0) == CREQ_RELAY, "a TLS record on a plaintext port is a stream that is not HTTP");
   CHECK(V("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 0) == CREQ_RELAY, "an HTTP/2 preface keeps today's path");
   CHECK(V("GET / HTTP/1.1\r\nHost: a\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", 0) == CREQ_RELAY,
