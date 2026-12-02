@@ -185,8 +185,8 @@ creq_block_route_gate(const creq_block_t *b, int fresh)
 static inline int
 creq_framing_verdict(int err, int framed, int not_http, int policy_listener)
 {
-  if (not_http)
-    return CREQ_RELAY;
+  if (not_http)  /* a policy attached since the stream began closes it too */
+    return policy_listener ? CREQ_CLOSE : CREQ_RELAY;
   switch (err) {
   case HPE_OK:
   case HPE_PAUSED:

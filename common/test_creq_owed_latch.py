@@ -16,6 +16,7 @@ import tempfile
 
 root = Path(__file__).resolve().parent
 source = (root / "sockproxy_http.c").read_text()
+header = (root / "sockproxy.h").read_text()
 
 
 def func(decl):
@@ -25,6 +26,16 @@ def func(decl):
 
 
 refuse = func("static int\nsp_h1_framing_refuse(")
+# What is queued for the client decides "an answer is owed" too, where the
+# tree has it; the request ID's snapshot is forgotten as a request begin does.
+has_txq = "static int\nsp_client_tx_queued(" in source
+txq = func("static int\nsp_client_tx_queued(") if has_txq else ""
+i = header.index("static inline void\nproxy_request_id_response_done(")
+rid_done = header[i:header.index("\n}\n", i) + 3]
+# The refusal forgets the snapshot through the one place a request begin
+# forgets it (proxy_request_id_request_begin), where the tree routes it so.
+has_rid_begin = "proxy_request_id_request_begin(pfe);" in refuse
+rid_begin = func("static void\nproxy_request_id_request_begin(") if has_rid_begin else ""
 has_r2 = "static int\nsp_l7_end_owed(" in source
 end_owed = func("static int\nsp_l7_end_owed(") if has_r2 else ""
 start = source.index("int\nhandle_client_data(")
@@ -46,12 +57,25 @@ enum llhttp_errno { HPE_OK = 0, HPE_INVALID_METHOD = 6 };
 #define SHUT_RD 0
 #define SHUT_RDWR 2
 #define log_debug(...) ((void)sizeof(printf(__VA_ARGS__)))  /* arguments used, never evaluated */
+#define PROXY_ENT_LOCK(e) ((void)(e))
+#define PROXY_ENT_UNLOCK(e) ((void)(e))
 typedef struct {
   int fd, odir, ai_gw_mode;
   uint8_t ai_gw_denied;
   size_t rcv_off;
   _Atomic uint32_t cresp_forwarded, cresp_completed;
+  void *cache_head;              /* client-bound bytes queued in the gateway */
+  int cache_draining;
+  char resp_request_id[64];      /* the request ID's snapshot */
+  int resp_corr_set;
+  uint8_t rid_fwd;
+  uint8_t rid_prev_owed;         /* an earlier answer was owed when the request began */
+  uint16_t metric_response_status;
 } proxy_fd_ent_t;
+#define RID_FWD_TAKEN     0x01
+#define RID_FWD_UNSURE    0x02
+#define RID_FWD_PREV_SEEN 0x04
+static char rid_at_record[64];
 static unsigned notes, denies, writes, mcp, shut_rdwr, parsed;
 static int hold;
 static int shutdown(int fd, int how) { (void)fd; assert(how == SHUT_RDWR); shut_rdwr++; return 0; }
@@ -61,8 +85,13 @@ static int sp_mcp_h1_refuse(proxy_fd_ent_t *pfe, int s) { (void)pfe; (void)s; mc
 static int proxy_note_local_refusal(proxy_fd_ent_t *pfe, uint16_t s) { (void)pfe; (void)s; notes++; return 1; }
 static void proxy_record_local_deny(proxy_fd_ent_t *pfe, int stage, int s, const char *c) {
   (void)stage; (void)s; (void)c;
-  if (pfe->ai_gw_mode) denies++;   /* the production record returns early on a plain rule */
+  if (!pfe->ai_gw_mode) return;    /* the production record returns early on a plain rule */
+  denies++;
+  snprintf(rid_at_record, sizeof(rid_at_record), "%s", pfe->resp_request_id);  /* proxy_request_id's fallback */
 }
+/* PRODUCTION_RID_DONE */
+/* PRODUCTION_RID_BEGIN */
+/* PRODUCTION_TXQ */
 static long sp_raw_refusal_write(proxy_fd_ent_t *pfe, const void *b, size_t n, int f, int st) {
   (void)pfe; (void)b; (void)f; (void)st; writes++; return (long)n;
 }
@@ -119,13 +148,42 @@ int main(void) {
   reset();
   assert(sp_h1_framing_refuse(&a, CREQ_REFUSE, HPE_INVALID_METHOD, 1) == -1);
   assert(notes == 1 && denies == 1 && writes == 1);
+  /* Q1, Q2: the counters say nothing is owed, but the client has bytes of
+   * the earlier answer still queued in the gateway (or being drained): a 400
+   * written now would overtake them and the close would cut them. It is the
+   * owed path: nothing written, nothing counted, nothing more read. */
+  for (int draining = 0; draining <= 1; draining++) {
+    proxy_fd_ent_t q = { .fd = 74 };
+    atomic_store(&q.cresp_forwarded, 1); atomic_store(&q.cresp_completed, 1);
+    static int queued;
+    if (draining) q.cache_draining = 1; else q.cache_head = &queued;
+    reset(); hold = 0;
+    assert(sp_h1_framing_refuse(&q, CREQ_REFUSE, HPE_INVALID_METHOD, 1) == -1);
+    assert(writes == 0 && notes == 0 && denies == 0 && q.ai_gw_denied == 1 && shut_rdwr == 1);
+    printf("ok Q%d refusal with client-bound bytes %s: the owed path, nothing written\n",
+           draining + 1, draining ? "being drained" : "still queued");
+  }
+  /* ID1: an AI-gateway rule, nothing owed or queued, the earlier request's ID
+   * still in the snapshot: the refusal's deny record carries no ID of an
+   * earlier request (a request refused before it has an ID of its own). */
+  proxy_fd_ent_t r = { .fd = 75, .ai_gw_mode = 1 };
+  atomic_store(&r.cresp_forwarded, 1); atomic_store(&r.cresp_completed, 1);
+  snprintf(r.resp_request_id, sizeof(r.resp_request_id), "capRGk-first");
+  reset(); rid_at_record[0] = 'x'; rid_at_record[1] = 0;
+  assert(sp_h1_framing_refuse(&r, CREQ_REFUSE, HPE_INVALID_METHOD, 1) == -1);
+  assert(denies == 1 && writes == 1);
+  assert(rid_at_record[0] == '\0');
+  puts("ok ID1 the refusal is not recorded under the earlier request's ID");
   /* a backend leg is never gated by the flag */
   proxy_fd_ent_t b = { .fd = 73, .odir = 1, .ai_gw_denied = 1 };
   reset(); assert(read_event(&b) == 0 && parsed == 1);
   puts("PASS refusal while an answer is owed: no count, record or write; no later read parsed");
 }
 '''
-fixture = (fixture.replace("/* PRODUCTION_REFUSE */", refuse)
+fixture = (fixture.replace("/* PRODUCTION_RID_DONE */", rid_done)
+           .replace("/* PRODUCTION_RID_BEGIN */", rid_begin)
+           .replace("/* PRODUCTION_TXQ */", txq)
+           .replace("/* PRODUCTION_REFUSE */", refuse)
            .replace("/* PRODUCTION_END_OWED */", end_owed)
            .replace("/* PRODUCTION_GUARD */", guard))
 if has_r2:
