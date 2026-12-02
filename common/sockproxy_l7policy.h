@@ -378,10 +378,10 @@ typedef struct {
 
 /*
  * l7_derive_origin — decide which address this request came from and record it
- * through `scope`. On a listener with no trusted ranges that is the socket
- * peer with no hops stepped past; otherwise it is the right-most hop of the
- * inbound chain that is not inside the listener's ranges, falling back to the
- * peer when every hop is. The chain it walks is `scope->hops`, captured as the
+ * through `scope`. On a listener with no trusted ranges, and for a socket
+ * peer outside them, that is the socket peer with no hops stepped past; for a
+ * peer inside them it is the right-most hop of the inbound chain that is not
+ * inside the listener's ranges, falling back to the peer when every hop is. The chain it walks is `scope->hops`, captured as the
  * request was parsed, so nothing is parsed here.
  *
  * l7_apply_req_filters calls this, so it runs wherever the header splice runs:
@@ -468,9 +468,10 @@ typedef void (*l7_hdr_emit_fn)(void *ctx, int op, const char *name,
 /*
  * l7_apply_req_filters — emit the request-header op set for `pfe` on the
  * L7_Proxy peer `ent`. Emits, IN ORDER:
- *   1. SET X-Forwarded-For — the inbound chain REPLACED by `xff_ip` (the real
- *      TCP peer) on a listener with no trusted ranges, or the inbound chain
- *      EXTENDED with `xff_ip` on one that has them; it also derives the
+ *   1. SET X-Forwarded-For — the inbound chain EXTENDED with `xff_ip` (the
+ *      real TCP peer) only when that peer is inside one of the listener's
+ *      trusted ranges, and REPLACED by `xff_ip` otherwise, as on a listener
+ *      without ranges; it also derives the
  *      request's origin, see l7_derive_origin. Both the chain it extends and
  *      the origin it records are named by `scope`, which belongs to the one
  *      request being spliced
