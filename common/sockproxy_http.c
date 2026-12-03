@@ -15188,6 +15188,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             log_debug("[TCP_INSPECT] fd=%d (h2): header-completion deadline %ums exceeded "
                      "(slowloris guard) — dropping connection", fd,
                      proxy_hdr_deadline_ms(h2ent));
+            shutdown(pfe->fd, SHUT_RDWR);   /* as at the HTTP/1.1 deadline below */
             return -1;
           }
         }
@@ -15418,7 +15419,11 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             log_debug("[TCP_INSPECT] fd=%d: header-completion deadline %ums exceeded "
                      "(slowloris guard) — dropping connection", fd,
                      proxy_hdr_deadline_ms(hent));
-            return -1;  /* restart/teardown — partial headers dropped at the deadline */
+            /* The -1 alone only ends this read: the notifier restarts its
+             * loop with the event consumed, and the next byte would arm the
+             * deadline again. The shutdown is what closes. */
+            shutdown(pfe->fd, SHUT_RDWR);
+            return -1;  /* partial headers dropped at the deadline */
           }
         }
 
