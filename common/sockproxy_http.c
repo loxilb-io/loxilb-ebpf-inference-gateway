@@ -11852,12 +11852,28 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
   return 0;
 }
 
+static int sp_client_tx_queued(proxy_fd_ent_t *pfe);
+static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
+
 /* A request head the gateway does not read as sent (a header name longer
  * than it keeps, a second or an empty Host): refused 400 before any byte of
- * it is relayed, and the connection closed. */
+ * it is relayed, and the connection closed. With an earlier request's answer
+ * still owed, or its bytes still queued for the client, a status written now
+ * would land inside that answer: nothing is written, and the connection ends
+ * as it does when a policy answers a request then (sp_l7_end_owed). The
+ * counters count this request already, as at a policy answer. */
 static int
 sp_h1_head_refuse(proxy_fd_ent_t *pfe, const char *code)
 {
+  uint32_t fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+
+  if (fwd > atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) + 1 ||
+      sp_client_tx_queued(pfe)) {
+    log_debug("[H1_HEAD_REFUSE] fd=%d %s while an answer is owed: nothing written, "
+              "the connection ends", pfe->fd, code);
+    (void)sp_l7_end_owed(pfe, fwd - 1);
+    return -1;
+  }
   return sp_mcp_enabled(pfe) ? sp_mcp_h1_refuse(pfe, 400) : sp_h1_json_refuse(pfe, code);
 }
 

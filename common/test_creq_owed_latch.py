@@ -38,6 +38,10 @@ has_rid_begin = "proxy_request_id_request_begin(pfe);" in refuse
 rid_begin = func("static void\nproxy_request_id_request_begin(") if has_rid_begin else ""
 has_r2 = "static int\nsp_l7_end_owed(" in source
 end_owed = func("static int\nsp_l7_end_owed(") if has_r2 else ""
+# A request head refused in the routing parser's callbacks (two Hosts, an
+# empty Host, a header name too long), where the tree has it.
+has_head = has_r2 and "static int\nsp_h1_head_refuse(" in source
+head_refuse = func("static int\nsp_h1_head_refuse(") if has_head else ""
 start = source.index("int\nhandle_client_data(")
 start = source.index("  if (!pfe->odir && pfe->ai_gw_denied)", start)
 guard = source[start:source.index("\n\n", start)]
@@ -100,6 +104,16 @@ static long sp_raw_refusal_write(proxy_fd_ent_t *pfe, const void *b, size_t n, i
 }
 /* PRODUCTION_REFUSE */
 /* PRODUCTION_END_OWED */
+#ifdef HAVE_HEAD_REFUSE
+/* what the refusal writes with nothing owed: the gateway's JSON 400 */
+static int sp_h1_json_refuse(proxy_fd_ent_t *pfe, const char *code) {
+  (void)code;
+  if (pfe->ai_gw_denied) return -1;
+  pfe->ai_gw_denied = 1; writes++; shutdown(pfe->fd, SHUT_RDWR);
+  return -1;
+}
+/* PRODUCTION_HEAD_REFUSE */
+#endif
 static int read_event(proxy_fd_ent_t *pfe) {
 /* PRODUCTION_GUARD */
   parsed++;
@@ -179,6 +193,37 @@ int main(void) {
   assert(denies == 1 && writes == 1);
   assert(rid_at_record[0] == '\0');
   puts("ok ID1 the refusal is not recorded under the earlier request's ID");
+#ifdef HAVE_HEAD_REFUSE
+  /* H1-H4: a head refused in the routing parser's callbacks while an earlier
+   * answer is owed (the counters) or its bytes are still queued: nothing is
+   * written into that answer; latched; closed, or held where the rule holds.
+   * The counters count the refused request itself (framed before it is
+   * parsed), as at a policy answer. */
+  for (int k = 0; k < 4; k++) {
+    proxy_fd_ent_t h = { .fd = 77 };
+    static int queued_h;
+    int by_queue = k & 1, held = (k >> 1) & 1;
+    if (by_queue) { atomic_store(&h.cresp_forwarded, 2); atomic_store(&h.cresp_completed, 1); h.cache_head = &queued_h; }
+    else { atomic_store(&h.cresp_forwarded, 3); atomic_store(&h.cresp_completed, 1); }
+    reset(); hold = held;
+    assert(sp_h1_head_refuse(&h, "duplicate_host") == -1);
+    assert(writes == 0 && notes == 0 && denies == 0 && mcp == 0);
+    assert(h.ai_gw_denied == 1);
+    assert(shut_rdwr == (held ? 0u : 1u));
+    assert(atomic_load(&h.cresp_forwarded) == (by_queue ? 1u : 2u));
+    for (int e = 0; e < 64; e++) assert(read_event(&h) == -1);
+    assert(parsed == 0);
+    printf("ok H%d head refusal with an answer %s%s: nothing written\n", k + 1,
+           by_queue ? "still queued" : "owed", held ? ", held" : "");
+  }
+  /* H5, control: nothing owed or queued: the 400, once */
+  proxy_fd_ent_t h5 = { .fd = 78 };
+  atomic_store(&h5.cresp_forwarded, 2); atomic_store(&h5.cresp_completed, 1);
+  reset(); hold = 0;
+  assert(sp_h1_head_refuse(&h5, "duplicate_host") == -1);
+  assert(writes == 1 && h5.ai_gw_denied == 1 && shut_rdwr == 1);
+  puts("ok H5 head refusal with nothing owed: the 400");
+#endif
   /* a backend leg is never gated by the flag */
   proxy_fd_ent_t b = { .fd = 73, .odir = 1, .ai_gw_denied = 1 };
   reset(); assert(read_event(&b) == 0 && parsed == 1);
@@ -190,9 +235,12 @@ fixture = (fixture.replace("/* PRODUCTION_RID_DONE */", rid_done)
            .replace("/* PRODUCTION_TXQ */", txq)
            .replace("/* PRODUCTION_REFUSE */", refuse)
            .replace("/* PRODUCTION_END_OWED */", end_owed)
+           .replace("/* PRODUCTION_HEAD_REFUSE */", head_refuse)
            .replace("/* PRODUCTION_GUARD */", guard))
 if has_r2:
     fixture = "#define HAVE_END_OWED 1\n" + fixture
+if has_head:
+    fixture = "#define HAVE_HEAD_REFUSE 1\n" + fixture
 with tempfile.TemporaryDirectory(prefix="creq-owed-latch-") as directory:
     test = Path(directory) / "test.c"
     binary = Path(directory) / "test"
