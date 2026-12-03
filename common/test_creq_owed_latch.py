@@ -42,6 +42,10 @@ end_owed = func("static int\nsp_l7_end_owed(") if has_r2 else ""
 # empty Host, a header name too long), where the tree has it.
 has_head = has_r2 and "static int\nsp_h1_head_refuse(" in source
 head_refuse = func("static int\nsp_h1_head_refuse(") if has_head else ""
+# Whether an earlier answer is owed, with the request being decided counted
+# only once the framer has seen it end, where the tree has it.
+has_owed_before = "static int\nsp_answer_owed_before(" in source
+owed_before = func("static int\nsp_answer_owed_before(") if has_owed_before else ""
 start = source.index("int\nhandle_client_data(")
 start = source.index("  if (!pfe->odir && pfe->ai_gw_denied)", start)
 guard = source[start:source.index("\n\n", start)]
@@ -76,6 +80,7 @@ typedef struct {
   uint8_t rid_prev_owed;         /* an earlier answer was owed when the request began */
   uint16_t metric_response_status;
   struct { int armed; } l7_hdr;  /* the header-completion clock */
+  struct { uint8_t open; } creq_blk;   /* the framer: a request begun and not ended */
 } proxy_fd_ent_t;
 static inline void sp_hdr_disarm(void *c) { ((struct { int armed; } *)c)->armed = 0; }
 #define RID_FWD_TAKEN     0x01
@@ -112,6 +117,7 @@ static int sp_h1_json_refuse(proxy_fd_ent_t *pfe, const char *code) {
   pfe->ai_gw_denied = 1; writes++; shutdown(pfe->fd, SHUT_RDWR);
   return -1;
 }
+/* PRODUCTION_OWED_BEFORE */
 /* PRODUCTION_HEAD_REFUSE */
 #endif
 static int read_event(proxy_fd_ent_t *pfe) {
@@ -223,6 +229,27 @@ int main(void) {
   assert(sp_h1_head_refuse(&h5, "duplicate_host") == -1);
   assert(writes == 1 && h5.ai_gw_denied == 1 && shut_rdwr == 1);
   puts("ok H5 head refusal with nothing owed: the 400");
+  /* H6: request 1 still owed (framed, not completed); request 2's head
+   * refused while its body is still arriving, so the framer has not counted
+   * it: an answer is owed, nothing is written, and the count is left at
+   * request 1. */
+  proxy_fd_ent_t h6 = { .fd = 79 };
+  h6.creq_blk.open = 1;
+  atomic_store(&h6.cresp_forwarded, 1); atomic_store(&h6.cresp_completed, 0);
+  reset(); hold = 0;
+  assert(sp_h1_head_refuse(&h6, "duplicate_host") == -1);
+  assert(writes == 0 && h6.ai_gw_denied == 1 && shut_rdwr == 1);
+  assert(atomic_load(&h6.cresp_forwarded) == 1u);
+  puts("ok H6 head refused while its body is still arriving, request 1 owed: nothing written");
+  /* H7: nothing framed at all and the framer between two requests: the
+   * count before is 0, not a wrap, so nothing is owed and the 400 is
+   * written. */
+  proxy_fd_ent_t h7 = { .fd = 80 };
+  atomic_store(&h7.cresp_forwarded, 0); atomic_store(&h7.cresp_completed, 0);
+  reset(); hold = 0;
+  assert(sp_h1_head_refuse(&h7, "duplicate_host") == -1);
+  assert(writes == 1 && shut_rdwr == 1);
+  puts("ok H7 nothing framed, framer between requests: not owed, the 400");
 #endif
   /* a backend leg is never gated by the flag */
   proxy_fd_ent_t b = { .fd = 73, .odir = 1, .ai_gw_denied = 1 };
@@ -235,6 +262,7 @@ fixture = (fixture.replace("/* PRODUCTION_RID_DONE */", rid_done)
            .replace("/* PRODUCTION_TXQ */", txq)
            .replace("/* PRODUCTION_REFUSE */", refuse)
            .replace("/* PRODUCTION_END_OWED */", end_owed)
+           .replace("/* PRODUCTION_OWED_BEFORE */", owed_before)
            .replace("/* PRODUCTION_HEAD_REFUSE */", head_refuse)
            .replace("/* PRODUCTION_GUARD */", guard))
 if has_r2:

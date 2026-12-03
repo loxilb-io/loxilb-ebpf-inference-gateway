@@ -11852,7 +11852,7 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
   return 0;
 }
 
-static int sp_client_tx_queued(proxy_fd_ent_t *pfe);
+static int sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before);
 static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
 
 /* A request head the gateway does not read as sent (a header name longer
@@ -11860,18 +11860,16 @@ static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
  * it is relayed, and the connection closed. With an earlier request's answer
  * still owed, or its bytes still queued for the client, a status written now
  * would land inside that answer: nothing is written, and the connection ends
- * as it does when a policy answers a request then (sp_l7_end_owed). The
- * counters count this request already, as at a policy answer. */
+ * as it does when a policy answers a request then (sp_l7_end_owed). */
 static int
 sp_h1_head_refuse(proxy_fd_ent_t *pfe, const char *code)
 {
-  uint32_t fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+  uint32_t before;
 
-  if (fwd > atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) + 1 ||
-      sp_client_tx_queued(pfe)) {
+  if (sp_answer_owed_before(pfe, &before)) {
     log_debug("[H1_HEAD_REFUSE] fd=%d %s while an answer is owed: nothing written, "
               "the connection ends", pfe->fd, code);
-    (void)sp_l7_end_owed(pfe, fwd - 1);
+    (void)sp_l7_end_owed(pfe, before);
     return -1;
   }
   return sp_mcp_enabled(pfe) ? sp_mcp_h1_refuse(pfe, 400) : sp_h1_json_refuse(pfe, code);
@@ -14927,6 +14925,25 @@ sp_client_tx_queued(proxy_fd_ent_t *pfe)
   return q;
 }
 
+/* Whether an answer to an earlier request is still owed when the request
+ * being decided is answered here: more requests framed before it than
+ * answers completed, or bytes of an earlier answer still queued for the
+ * client. The framer counts a request at its message end, so the one being
+ * decided is among the framed only once the framer has seen it end; while its
+ * body is still arriving it is not. *before is the count framed before it. */
+static int
+sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before)
+{
+  uint32_t fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+  uint32_t self = pfe->creq_blk.open ? 0 : 1;
+
+  /* No path is known in which nothing was framed and the framer stands
+   * between two requests; the count is 0 there, never a wrap. */
+  *before = fwd >= self ? fwd - self : 0;
+  return *before > atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) ||
+         sp_client_tx_queued(pfe);
+}
+
 /* A request decided while an earlier request's answer is still owed ends the
  * connection without writing into that answer: the request (and whatever of
  * it is buffered) is dropped, the requests framed past `fwd` were never
@@ -16114,10 +16131,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
               if (l7_policy_on((proxy_map_ent_t *)pfe->head)) {
                 int l7_refs = 0;
                 int l7_v = l7_route_verdict(pfe, (proxy_map_ent_t *)pfe->head, &l7_refs);
-                uint32_t l7_fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
-                int l7_owed = l7_fwd > atomic_load_explicit(&pfe->cresp_completed,
-                                                            memory_order_relaxed) + 1 ||
-                              sp_client_tx_queued(pfe);
+                uint32_t l7_before;
+                int l7_owed = sp_answer_owed_before(pfe, &l7_before);
                 ka_l7 = ka_l7_action(l7_v == L7_DISPATCH_TERMINATED ? KA_L7_VERDICT_TERMINAL :
                                      l7_v == L7_DISPATCH_FORWARD ? KA_L7_VERDICT_FORWARD :
                                      KA_L7_VERDICT_NONE, l7_refs, l7_owed);
@@ -16129,8 +16144,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 }
                 if (ka_l7 == KA_L7_END) {
                   log_debug("[L7_POLICY] fd=%d request %u decided while an answer is owed: "
-                            "nothing written, the connection ends", pfe->fd, l7_fwd);
-                  if (sp_l7_end_owed(pfe, l7_fwd - 1) > 0)
+                            "nothing written, the connection ends", pfe->fd, l7_before + 1);
+                  if (sp_l7_end_owed(pfe, l7_before) > 0)
                     goto burst_break;
                   return -1;
                 }
