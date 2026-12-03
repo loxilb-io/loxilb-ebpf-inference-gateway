@@ -1361,6 +1361,18 @@ test_creq_block: test_creq_block.c sockproxy_creq_block.h sockproxy_h1_hdr.h soc
 test_creq: test_creq_block
 	./test_creq_block
 
+# The request framer and the routing parser end a request's head, and the
+# request, at the same byte for every input (two llhttp parsers set up as the
+# gateway sets them up). Address and undefined-behaviour sanitizers on.
+test_h1_head_agree: test_h1_head_agree.c llhttp.c httpapi.c http.c
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -c -o test_h1_head_agree.to $< -I.
+	$(CC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ test_h1_head_agree.to llhttp.c httpapi.c http.c -I.
+	rm -f test_h1_head_agree.to
+
+.PHONY: test_h1agree
+test_h1agree: test_h1_head_agree
+	./test_h1_head_agree
+
 # The refusal mark (sockproxy_refusal_mark.h): the stage a gateway-written
 # refusal names and the request ID it echoes, whole or absent; the mark
 # spliced into the finished texts, read back by the real response framer at

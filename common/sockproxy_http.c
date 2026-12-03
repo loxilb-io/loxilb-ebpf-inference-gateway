@@ -10778,7 +10778,7 @@ sp_h1_kept_request_reset(proxy_fd_ent_t *pfe)
   /* The slot carries the next request: the EPP stream of the previous one
    * must be over (reported) by now; if not, the abort goes out here. */
   epp_request_end(pfe);
-  llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+  llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
 }
 
 /* Park this connection until a unit frees: reads paused, HUP-only interest
@@ -13934,7 +13934,7 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   npfe1->settings.on_header_value_complete = sp_h1_header_value_complete;
   npfe1->settings.on_url = handle_url;
   npfe1->settings.uarg = npfe1;
-  llhttp_init(&npfe1->parser, HTTP_BOTH, &npfe1->settings);
+  llhttp_init(&npfe1->parser, HTTP_REQUEST, &npfe1->settings);
   
 #ifdef HAVE_PROXY_EXTRA_DEBUG
   log_debug("[HTTP_PARSER_INIT] fd=%d: Parser initialized, ready for HTTP data", new_sd);
@@ -14508,7 +14508,7 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
     }
 
     if (!pfe->json_guard_streaming)
-      llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+      llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
 
     /* The backend now owns this request, so until its response is framed the
      * client is owed an answer. A half-close arriving in that window must not
@@ -14926,7 +14926,7 @@ sp_h1_json_stream_read(proxy_fd_ent_t *pfe, const uint8_t *data, size_t len,
     pfe->json_guard_chunked = 0;
     pfe->stream_body_remaining = 0;
     pfe->http_hdrs_done = pfe->http_pok = pfe->http_body_complete = 0;
-    llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+    llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
   }
   return 0;
 }
@@ -15446,7 +15446,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                * HEADERS, and until then the h2 branch times from the first
                * byte. */
               pfe->parsed_off = 0;
-              llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+              llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
               if (proxy_h2_handle_client_data(pfe) < 0) {
                 proxy_h2_client_end_mark(pfe, SP_H2_END_SESSION_ERROR, 0, NULL);
                 log_error("[HTTP/2] fd=%d: Failed to handle client data", fd);
@@ -16126,7 +16126,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           pd_cleanup(pfe);
           pfe->pd_phase = PD_PHASE_NONE;
 
-          llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+          llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
           phurl = NULL;
         }
 
