@@ -10406,6 +10406,7 @@ handle_on_message_begin(llhttp_t* parser)
     pfe->http_content_type_field = 0;
     pfe->http_body_media = 0;
     pfe->http_content_type_count = 0;
+    pfe->host_lines = pfe->host_val = 0;
     pfe->http_corr_field = 0;
     pfe->json_guard_active = pfe->json_guard_streaming = 0;
     pfe->json_guard_chunked = pfe->json_guard_tail_len = 0;
@@ -11695,6 +11696,10 @@ sp_h1_json_refuse(proxy_fd_ent_t *pfe, const char *code)
   {
     const char *msg = strcmp(code, "invalid_model_field") == 0 ?
       "model must be a JSON string of at most 127 bytes" :
+      strcmp(code, "header_name_too_long") == 0 ?
+      "a header name is longer than the gateway reads" :
+      strcmp(code, "duplicate_host") == 0 || strcmp(code, "empty_host") == 0 ?
+      "a request carries one Host header, with a value" :
       "ambiguous or invalid JSON request";
 
     if (pfe->json_guard_streaming) {
@@ -11839,6 +11844,15 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
   return 0;
 }
 
+/* A request head the gateway does not read as sent (a header name longer
+ * than it keeps, a second or an empty Host): refused 400 before any byte of
+ * it is relayed, and the connection closed. */
+static int
+sp_h1_head_refuse(proxy_fd_ent_t *pfe, const char *code)
+{
+  return sp_mcp_enabled(pfe) ? sp_mcp_h1_refuse(pfe, 400) : sp_h1_json_refuse(pfe, code);
+}
+
 static int
 handle_on_headers_complete(llhttp_t* parser)
 {
@@ -11860,6 +11874,8 @@ handle_on_headers_complete(llhttp_t* parser)
                               parser->content_length : 0;
   }
   pfe->http_hdrs_done = 1;
+  if (pfe->odir == 0 && pfe->host_lines == 1 && !pfe->host_val)
+    return sp_h1_head_refuse(pfe, "empty_host");
   if (pfe->odir == 0 && pfe->http_content_type_count > 1 && !sp_mcp_enabled(pfe))
     return sp_h1_json_refuse(pfe, "duplicate_content_type");
   pfe->json_guard_chunked = (parser->flags & F_CHUNKED) != 0;
@@ -13195,11 +13211,18 @@ handle_header_name(llhttp_t *parser, const char *at, size_t length)
   if (pfe->odir == 0 && !pfe->http_hdrs_done)
     sp_h1_header_span(pfe, at, length);
 
+  /* Each value is credited to the name before it (last_header_name). A
+   * name the gateway cannot keep would leave the previous one there. */
+  if (pfe->odir == 0 && length >= sizeof(pfe->last_header_name))
+    return sp_h1_head_refuse(pfe, "header_name_too_long");
   if (length >= sizeof(str)-1) {
     return 0;
   }
   strncpy(str, at, length);
   str[length] = '\0';
+  if (pfe->odir == 0 && length == 4 && !strcasecmp(str, "Host") &&
+      ++pfe->host_lines > 1)
+    return sp_h1_head_refuse(pfe, "duplicate_host");
 
 #ifdef HAVE_PROXY_EXTRA_DEBUG
   // Debug log for header name parsing
@@ -13270,7 +13293,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   /* X-Request-Id is the request's correlation key: stored in vllm_request_id
    * for the audit trail, the echo on a gateway-written answer and P/D
    * propagation. */
-  if (!strncasecmp("X-Request-Id", pfe->last_header_name, 12)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Request-Id")) {
     size_t copy_len = length < sizeof(pfe->vllm_request_id) - 1
                     ? length : sizeof(pfe->vllm_request_id) - 1;
     memcpy(pfe->vllm_request_id, at, copy_len);
@@ -13290,7 +13313,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
     // ROUTE 1: Cookie-specific extraction (cookie:NAME)
     if (strncmp(pfe->session_header_name, "cookie:", 7) == 0) {
       // Only process Cookie header
-      if (!strncasecmp("Cookie", pfe->last_header_name, 6)) {
+      if (!strcasecmp(pfe->last_header_name, "Cookie")) {
         const char *cookie_name = pfe->session_header_name + 7;  // Skip "cookie:"
 
         // Build full Cookie header string for parsing
@@ -13343,7 +13366,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
                pfe->fd, pfe->last_header_name);
 #endif
       // Only process Authorization header
-      if (!strncasecmp("Authorization", pfe->last_header_name, 13)) {
+      if (!strcasecmp(pfe->last_header_name, "Authorization")) {
 #ifdef HAVE_PROXY_EXTRA_DEBUG
         log_debug("[BASICAUTH_MATCH] fd=%d: Authorization header matched, value length=%zu",
                  pfe->fd, length);
@@ -13416,7 +13439,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
 
   // Criterion A: Extract X-Model header for model-based endpoint pool selection
   // Priority: X-Model header (fast path) > JSON body "model" field > "" (wildcard)
-  if (!strncasecmp("X-Model", pfe->last_header_name, 7)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Model")) {
     if (length > 0 && length < sizeof(pfe->x_model_header)) {
       strncpy(pfe->x_model_header, at, length);
       pfe->x_model_header[length] = '\0';
@@ -13438,7 +13461,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
     sp_ttl_hint_val(&pfe->ttl_hint, at, length);
 
   // AI Gateway: Extract X-Api-Key header for data-plane enforcement
-  if (!strncasecmp("X-Api-Key", pfe->last_header_name, 9)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Api-Key")) {
     if (length > 0 && length < sizeof(pfe->x_api_key_raw)) {
       strncpy(pfe->x_api_key_raw, at, length);
       pfe->x_api_key_raw[length] = '\0';
@@ -13459,7 +13482,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   // above. A value over the 4 KB cap is NOT stored truncated: a truncated
   // JWT would fail verification anyway, but as an indistinguishable
   // bad_signature — the oversize flag keeps the 401 reason honest.
-  if (!strncasecmp("Authorization", pfe->last_header_name, 13)) {
+  if (!strcasecmp(pfe->last_header_name, "Authorization")) {
     if (!pfe->bearer_capturing) {
       pfe->bearer_capturing = 1;
       pfe->bearer_len = 0;
@@ -13481,7 +13504,9 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
 
   // FIXED: Properly match Host header using last_header_name instead of flawed http_hok/http_hvok logic
   // This prevents capturing wrong header values (e.g., User-Agent) as the hostname
-  if (!strncasecmp("Host", pfe->last_header_name, 4)) {
+  if (!strcasecmp(pfe->last_header_name, "Host")) {
+    if (pfe->odir == 0 && length > 0)
+      pfe->host_val = 1;
     if (length < sizeof(pfe->host_url)) {
       strncpy(pfe->host_url, at, length);
       pfe->host_url[length] = '\0';
@@ -13493,7 +13518,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   // Parse W3C Trace Context traceparent header (: Protocol Analyzer)
   // Format: 00-<trace_id>-<parent_id>-<flags>
   // Example: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
-  if (!strncasecmp("traceparent", pfe->last_header_name, 11)) {
+  if (!strcasecmp(pfe->last_header_name, "traceparent")) {
     if (is_tracing_enabled()) {
       char header_buf[128];
       if (length < sizeof(header_buf) - 1) {
