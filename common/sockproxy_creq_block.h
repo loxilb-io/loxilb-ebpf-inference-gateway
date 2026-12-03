@@ -21,6 +21,14 @@
  * on a read only when hdr_block is 1, and then on the read's first header
  * block only: that is once per request and never on body bytes.
  *
+ * The same state decides when the routing parser may run
+ * (creq_block_route_gate): it is handed a request's head only whole, never
+ * part of one, and never a read the framer refused.
+ *
+ *   creq_block_buf_start()   a read landed at the buffer's first byte
+ *   creq_block_rebase()      the buffer was shifted to start where the
+ *                            framer ended a request in this read
+ *
  * Header-only and free of gateway types so the unit test drives it with the
  * real framer.
  */
@@ -35,7 +43,18 @@ typedef struct creq_block {
   uint8_t rd_hdrs;    /* the first request begun in this read ended its header block in it */
   uint8_t rd_msgs;    /* requests begun in this read */
   uint8_t hdr_block;  /* the answer for the read last framed */
+  uint8_t in_head;    /* a request's first byte has been framed and its head's end has not */
+  uint8_t refused;    /* the framer refused the read last framed */
+  uint8_t buf_start;  /* the buffer's first byte began between two requests */
 } creq_block_t;
+
+/* What the parse phase does with the buffer after a read was framed. */
+enum {
+  CREQ_ROUTE_PARSE = 0,  /* feed the routing parser from where it stopped */
+  CREQ_ROUTE_WAIT,       /* a head is unfinished: read on, parse nothing */
+  CREQ_ROUTE_REFUSED,    /* the parse-error path, the routing parser not run */
+};
+#define CREQ_BLOCK_ROUTE_GATE 1
 
 static inline void
 creq_block_reset(creq_block_t *b)
@@ -45,6 +64,9 @@ creq_block_reset(creq_block_t *b)
   b->rd_hdrs = 0;
   b->rd_msgs = 0;
   b->hdr_block = 0;
+  b->in_head = 0;
+  b->refused = 0;
+  b->buf_start = 0;
 }
 
 static inline void
@@ -54,12 +76,14 @@ creq_block_read_begin(creq_block_t *b)
   b->rd_hdrs = 0;
   b->rd_msgs = 0;
   b->hdr_block = 0;
+  b->refused = 0;
 }
 
 static inline void
 creq_block_msg_begin(creq_block_t *b)
 {
   b->open = 1;
+  b->in_head = 1;
   if (b->rd_msgs < UINT8_MAX)
     b->rd_msgs++;
 }
@@ -67,6 +91,7 @@ creq_block_msg_begin(creq_block_t *b)
 static inline void
 creq_block_hdrs_done(creq_block_t *b)
 {
+  b->in_head = 0;
   /* Only the header block that opens the read counts: a second request in
    * the same read has its header block somewhere after the first one's
    * body, where no caller looks. */
@@ -78,6 +103,7 @@ static inline void
 creq_block_msg_done(creq_block_t *b)
 {
   b->open = 0;
+  b->in_head = 0;
 }
 
 static inline void
@@ -87,9 +113,53 @@ creq_block_read_end(creq_block_t *b, int ok)
     /* Not a request the framer can follow: nothing in it is a header block,
      * and the framer starts over on the next read. */
     creq_block_reset(b);
+    b->refused = 1;
     return;
   }
   b->hdr_block = (uint8_t)(b->at_start && b->rd_hdrs);
+}
+
+/* After read_begin, for a read that lands at the buffer's first byte: the
+ * buffer starts where this read starts. Kept until the buffer is rewound,
+ * whatever later reads append. */
+static inline void
+creq_block_buf_start(creq_block_t *b)
+{
+  b->buf_start = b->at_start;
+}
+
+/* After read_end, when the bytes past a streamed request's end were moved to
+ * the buffer's first byte. They begin between two requests if the framer
+ * began a request in this read or stands between two: a read that only
+ * continued a request it had not ended cannot hold the start of another. */
+static inline void
+creq_block_rebase(creq_block_t *b)
+{
+  b->buf_start = (uint8_t)(b->rd_msgs > 0 || !b->open);
+}
+
+/* The gate before the routing parser, asked after every client read the
+ * parse phase takes. `fresh`: the routing parser would begin a request at
+ * the buffer's first byte (nothing of the buffer parsed, and it stands
+ * between two requests).
+ *
+ *   - a read the framer refused takes the parse-error path, unparsed;
+ *   - a parse that would begin at a buffer whose first byte did not begin
+ *     between two requests does too: the routing parser would read part of
+ *     a head as a head of its own;
+ *   - while the framer is inside a head it has not seen end, nothing is
+ *     parsed: the head is parsed once, whole, when it has ended;
+ *   - otherwise the routing parser is fed. */
+static inline int
+creq_block_route_gate(const creq_block_t *b, int fresh)
+{
+  if (b->refused)
+    return CREQ_ROUTE_REFUSED;
+  if (fresh && !b->buf_start)
+    return CREQ_ROUTE_REFUSED;
+  if (b->in_head)
+    return CREQ_ROUTE_WAIT;
+  return CREQ_ROUTE_PARSE;
 }
 
 #endif /* __SOCKPROXY_CREQ_BLOCK_H__ */

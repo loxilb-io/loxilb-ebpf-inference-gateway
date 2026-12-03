@@ -12660,7 +12660,12 @@ creq_parser_init(proxy_fd_ent_t *pfe)
  *
  * It also leaves, in creq_blk.hdr_block, where this read stands in its
  * request (sockproxy_creq_block.h). The relay path asks that before it
- * treats a read as a header block; a blank line in a body is not one. */
+ * treats a read as a header block; a blank line in a body is not one. The
+ * parse phase asks creq_block_route_gate() before the routing parser runs.
+ *
+ * test_h1_route_gate.c copies this function's framer lines (begin, execute,
+ * on an error re-init and read_end(0), else read_end(1), and the buffer-start
+ * latch): a change here is a change there. */
 static void
 creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
 {
@@ -12673,6 +12678,8 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     creq_parser_init(client);
   }
   creq_block_read_begin(&client->creq_blk);
+  if (client->rcv_off == 0)
+    creq_block_buf_start(&client->creq_blk);
   /* Before this read's requests are counted: what a connection whose pool
    * is gone still owes answers for (sockproxy_held_conn.h). */
   client->creq_fwd_at_read = atomic_load_explicit(&client->cresp_forwarded, memory_order_relaxed);
@@ -15218,6 +15225,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           continue;
         memmove(pfe->rcvbuf, pfe->rcvbuf + consumed, (size_t)rc - consumed);
         rc -= (int)consumed;
+        creq_block_rebase(&pfe->creq_blk);
       }
       if (pfe->stream_body_remaining > 0 && rc > 0) {
         if (pfe->rfd[0] <= 0) {
@@ -15246,6 +15254,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if ((size_t)rc > sb_take) {
           memmove(pfe->rcvbuf, pfe->rcvbuf + sb_take, (size_t)rc - sb_take);
           rc = (int)((size_t)rc - sb_take);
+          creq_block_rebase(&pfe->creq_blk);
           /* fall through: remaining bytes start the next request (parse) */
         } else {
 #if defined(HAVE_SOCKOPS)
@@ -15473,6 +15482,22 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           }
         }
 
+        /* The routing parser decides on the fields its callbacks hand it,
+         * and hands a field that spans two reads as two pieces. So it is
+         * fed a head only once the framer, fed every read above, has seen
+         * that head end, and never a read the framer refused or a buffer
+         * that begins inside a request (sockproxy_creq_block.h).
+         * `fresh`: the routing parser would begin a request at the buffer's
+         * first byte. Not when it is inside a message (a body read after
+         * the head was forwarded; test_h1_route_gate pins this term). Not
+         * when it has parsed part of this buffer already (parsed_off > 0):
+         * it then continues a buffer whose start the gate has judged. No
+         * row pins the parsed_off term; no path found reaches the gate
+         * with parsed_off > 0 outside a message in a buffer whose start was
+         * not latched. It is kept so that such a path is not refused. */
+        int route_gate = creq_block_route_gate(&pfe->creq_blk,
+            pfe->parsed_off == 0 && pfe->parser.finish != HTTP_FINISH_UNSAFE);
+
         // Reset flags before parsing
         if (pfe->parsed_off == 0)
           pfe->http_pipelined = 0;
@@ -15501,8 +15526,13 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                   fd, to_parse, pfe->parsed_off, parse_preview);
 #endif
 
-        enum llhttp_errno err = llhttp_execute(&pfe->parser,
-                                (char *)pfe->rcvbuf + pfe->parsed_off, to_parse);
+        /* WAIT parses nothing and leaves parsed_off: the read takes the
+         * partial-request path, as an unfinished head always has. REFUSED
+         * takes the parse-error path below without running the parser. */
+        enum llhttp_errno err = route_gate == CREQ_ROUTE_WAIT ? HPE_OK :
+                                route_gate == CREQ_ROUTE_REFUSED ? HPE_USER :
+            llhttp_execute(&pfe->parser,
+                           (char *)pfe->rcvbuf + pfe->parsed_off, to_parse);
 
         if (sp_mcp_enabled(pfe) && err == HPE_PAUSED) {
           const char *end = llhttp_get_error_pos(&pfe->parser);
@@ -15528,7 +15558,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         }
 
         // Update how much we've parsed
-        pfe->parsed_off = pfe->rcv_off;
+        if (route_gate == CREQ_ROUTE_PARSE)
+          pfe->parsed_off = pfe->rcv_off;
 
         /* llhttp reports the Host callbacks only while parsing the headers.
          * A continuation read of the same request — an oversize JSON request
