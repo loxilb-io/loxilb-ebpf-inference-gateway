@@ -237,6 +237,9 @@ jobs:
       - name: A response the gateway writes itself is recorded once, as a staged refusal or an outage, without a TTFB sample (source invariant, mutation-tested)
         run: make -C common check_local_answers
 
+      - name: A request the framer refuses is refused before any byte of it is relayed (source invariant, mutation-tested)
+        run: make -C common check_creq_refuse_order
+
       - name: The capacity-queue deadline timer is opened by proxy_main before any worker thread (source invariant, mutation-tested)
         run: make -C common check_deadline_init_order
 

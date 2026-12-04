@@ -1242,6 +1242,7 @@ struct proxy_fd_ent {
   uint8_t  creq_parser_inited;
   creq_block_t cresp_blk;            // the same for a backend read and its response, kept by the response framer
   creq_block_t creq_blk;             // where the last client read stands in its request (sockproxy_creq_block.h)
+  uint8_t  creq_not_http;             // the stream was relayed as not HTTP from its first byte (creq_framing_verdict)
   /* A connection whose pool is gone (sockproxy_held_conn.h). Set on the
    * client's worker: creq_fwd_at_read before each read is framed, the rest
    * when a read is not relayed (held_end under this entry's lock). Read by
@@ -1755,6 +1756,10 @@ struct proxy_fd_ent {
                                       // socket shut down). Read after llhttp_execute to keep a policy
                                       // denial out of the parse-error fallback, which relays the buffer
                                       // raw to a backend -- the exact path a denial must never take.
+                                      // Also set, on any rule kind, when a request is refused while an
+                                      // earlier answer is still owed (sp_h1_framing_refuse): it then
+                                      // means only "read nothing more from this client"; nothing that
+                                      // counts, records or tears down reads it.
   uint8_t  ai_gw_stream_gated;        // 1 = the AI gate already admitted this STREAMED request at the
                                       // dispatch site (the parser never completes a streamed body, so
                                       // on_message_complete cannot run it). Cleared at the request
