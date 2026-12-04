@@ -14955,6 +14955,10 @@ sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
   atomic_store_explicit(&pfe->cresp_forwarded, fwd, memory_order_relaxed);
   pfe->rcv_off = 0;
   pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */
+  /* A head refused in its callbacks ends before headers-complete, which would
+   * have disarmed the header clock its begin armed. Nothing more is read, so
+   * no header deadline applies; a held connection is bounded by the hold. */
+  sp_hdr_disarm(&pfe->l7_hdr);
   if (sp_client_eof_keep(pfe))
     return 1;
   shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */
