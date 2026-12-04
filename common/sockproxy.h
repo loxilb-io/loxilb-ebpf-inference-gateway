@@ -1757,9 +1757,9 @@ struct proxy_fd_ent {
                                       // denial out of the parse-error fallback, which relays the buffer
                                       // raw to a backend -- the exact path a denial must never take.
                                       // Also set, on any rule kind, when a request is refused while an
-                                      // earlier answer is still owed (sp_h1_framing_refuse): it then
-                                      // means only "read nothing more from this client"; nothing that
-                                      // counts, records or tears down reads it.
+                                      // earlier answer is still owed (sp_h1_framing_refuse,
+                                      // sp_l7_end_owed): it then means only "read nothing more from this
+                                      // client"; nothing that counts, records or tears down reads it.
   uint8_t  ai_gw_stream_gated;        // 1 = the AI gate already admitted this STREAMED request at the
                                       // dispatch site (the parser never completes a streamed body, so
                                       // on_message_complete cannot run it). Cleared at the request
