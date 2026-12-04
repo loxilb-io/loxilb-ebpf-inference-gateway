@@ -10731,12 +10731,20 @@ sp_fc_route_eligible(void *ctx, int ep)
 /* Whether a refusal may leave this connection open for its next request:
  * only when the whole request body sits in the buffer (the parser saw the
  * message complete and nothing was streamed), so no unread bytes are left
- * that the next parse would take for a new request. */
+ * that the next parse would take for a new request. And only when the
+ * framer holds no request past the refused one: the kept reset empties the
+ * buffer, which would drop that request unanswered and let the next answer
+ * be read as its own. */
 static int
 sp_h1_refusal_keeps_connection(const proxy_fd_ent_t *pfe)
 {
+  proxy_fd_ent_t *c = (proxy_fd_ent_t *)pfe;
+  uint32_t framed = atomic_load_explicit(&c->cresp_forwarded, memory_order_relaxed) -
+                    atomic_load_explicit(&c->cresp_completed, memory_order_relaxed);
+
   return pfe->odir == 0 && !pfe->h2_session && pfe->http_body_complete &&
-         !pfe->is_streamable && !pfe->reap_resp;
+         !pfe->is_streamable && !pfe->reap_resp &&
+         !pfe->creq_blk.open && framed <= 1;
 }
 
 /* Per-request state after a refusal that keeps the connection: what the

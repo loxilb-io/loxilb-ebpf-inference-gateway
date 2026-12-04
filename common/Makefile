@@ -1360,6 +1360,7 @@ test_creq_block: test_creq_block.c sockproxy_creq_block.h sockproxy_h1_hdr.h soc
 .PHONY: test_creq
 test_creq: test_creq_block
 	./test_creq_block
+	python3 test_h1_refusal_keep.py
 
 # The request framer and the routing parser end a request's head, and the
 # request, at the same byte for every input (two llhttp parsers set up as the
