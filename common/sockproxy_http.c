@@ -14950,6 +14950,11 @@ sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
     log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d) "
               "while an answer is owed: nothing written, nothing more read",
               pfe->fd, err);
+    /* The read is dropped: bytes of a head begun in an earlier read would be
+     * a residue the hold refuses, and its header clock would cut the held
+     * answer at the deadline. */
+    pfe->rcv_off = 0;
+    sp_hdr_disarm(&pfe->l7_hdr);
     pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */
     if (sp_client_eof_keep(pfe))
       return 1;
