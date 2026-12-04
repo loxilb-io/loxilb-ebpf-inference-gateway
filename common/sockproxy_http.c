@@ -15522,6 +15522,13 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
          * not latched. It is kept so that such a path is not refused. */
         int route_gate = creq_block_route_gate(&pfe->creq_blk,
             pfe->parsed_off == 0 && pfe->parser.finish != HTTP_FINISH_UNSAFE);
+        /* Under WAIT the routing parser has not begun the request whose head
+         * is arriving, so its message begin has not armed the header clock,
+         * and http_hdrs_done is still the request before it. The clock
+         * follows the framer's head here: armed while a head is open. */
+        if (route_gate == CREQ_ROUTE_WAIT && pfe->creq_blk.in_head &&
+            !sp_hdr_armed(&pfe->l7_hdr))
+          proxy_hdr_arm(pfe, time(NULL), -1);
 
         // Reset flags before parsing
         if (pfe->parsed_off == 0)
@@ -15605,7 +15612,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
            * Keyed on the header block being complete, not on http_hok: that flag
            * flips on the first "Host:" name, so a slowloris that sends "Host:" first
            * had its anchor cleared on its first partial read and was never dropped. */
-          if (pfe->http_hdrs_done) {
+          if (pfe->http_hdrs_done && route_gate != CREQ_ROUTE_WAIT) {
             sp_hdr_disarm(&pfe->l7_hdr);
             /* arm the member-data idle baseline. The request is now fully received and
              * about to be relayed to the member, so the timeoutMemberData deadline must start counting
