@@ -146,7 +146,7 @@ static void owed(const char *what, int ai, int held, int r2) {
   assert(shut_rdwr == (held ? 0u : 1u));
   for (int e = 0; e < 64; e++) assert(read_event(&c) == -1);
   assert(parsed == 0);
-  if (!r2) assert(c.l7_hdr.armed == 0);   /* no header deadline on a latched, held connection */
+  assert(c.l7_hdr.armed == 0);   /* no header deadline on a latched, held connection */
   printf("ok %s\n", what);
 }
 int main(void) {
@@ -211,8 +211,9 @@ int main(void) {
     int by_queue = k & 1, held = (k >> 1) & 1;
     if (by_queue) { atomic_store(&h.cresp_forwarded, 2); atomic_store(&h.cresp_completed, 1); h.cache_head = &queued_h; }
     else { atomic_store(&h.cresp_forwarded, 3); atomic_store(&h.cresp_completed, 1); }
-    reset(); hold = held;
+    reset(); hold = held; h.l7_hdr.armed = 1;
     assert(sp_h1_head_refuse(&h, "duplicate_host") == -1);
+    assert(h.l7_hdr.armed == 0);   /* the clock its begin armed is not left to cut the held answer */
     assert(writes == 0 && notes == 0 && denies == 0 && mcp == 0);
     assert(h.ai_gw_denied == 1);
     assert(shut_rdwr == (held ? 0u : 1u));
