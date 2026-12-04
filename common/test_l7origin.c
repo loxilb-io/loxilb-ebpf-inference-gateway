@@ -261,6 +261,45 @@ test_trusting_listener(void)
         "a chain entirely of ours resolves to the peer, with the hops counted");
 }
 
+/* A listener that trusts a range, and a peer outside it: whatever chain the
+ * peer sends was written by the peer itself, so it is REPLACED as at the edge
+ * and attributes nothing - also when it ends in an address of ours. */
+static void
+test_untrusted_peer_on_trusting_listener(void)
+{
+  static const char *cidrs[] = { "10.0.0.0/8" };
+  proxy_fd_ent_t pfe;
+  proxy_map_ent_t ent;
+  const emitted_t *e;
+
+  memset(&ent, 0, sizeof(ent));
+  ent.l7_n_trusted_ranges = ranges_of(ent.l7_trusted_ranges, cidrs, 1);
+  CHECK(ent.l7_n_trusted_ranges == 1, "the listener has its range");
+
+  apply_with_chain(&pfe, &ent, "9.9.9.9", "203.0.113.5");
+  e = emitted("X-Forwarded-For");
+  CHECK(e && e->op == L7HDR_SET && strcmp(e->value, "203.0.113.5") == 0,
+        "a peer outside the ranges: its chain is REPLACED by the peer");
+  CHECK(pfe.l7_xff_verdict == SP_XFF_REPLACED, "and the verdict says REPLACED");
+  CHECK(strcmp(pfe.l7_origin_ip, "203.0.113.5") == 0 && pfe.l7_trusted_hops == 0,
+        "and the peer is the origin, no hop stepped past");
+
+  apply_with_chain(&pfe, &ent, "9.9.9.9, 10.0.0.6", "203.0.113.5");
+  e = emitted("X-Forwarded-For");
+  CHECK(e && e->op == L7HDR_SET && strcmp(e->value, "203.0.113.5") == 0,
+        "a chain ending in an address of ours, from a peer outside: still REPLACED");
+  CHECK(pfe.l7_xff_verdict == SP_XFF_REPLACED, "and the verdict says REPLACED");
+  CHECK(strcmp(pfe.l7_origin_ip, "203.0.113.5") == 0 && pfe.l7_trusted_hops == 0,
+        "and the peer is the origin, no hop stepped past");
+
+  apply_with_chain(&pfe, &ent, NULL, "203.0.113.5");
+  e = emitted("X-Forwarded-For");
+  CHECK(e && e->op == L7HDR_SET && strcmp(e->value, "203.0.113.5") == 0,
+        "no chain at all: the peer, as before");
+  CHECK(strcmp(pfe.l7_origin_ip, "203.0.113.5") == 0 && pfe.l7_trusted_hops == 0,
+        "and the peer is the origin");
+}
+
 /* The chain belongs to the request, not the connection. The header store the
  * policy engine reads is per-connection and never reset, so reading the chain
  * from it would answer a keep-alive connection's second request with its
@@ -622,6 +661,7 @@ main(void)
   listeners_init();
   test_edge_listener();
   test_trusting_listener();
+  test_untrusted_peer_on_trusting_listener();
   test_per_request();
   test_several_chain_lines();
   test_overflowing_chain_keeps_the_right_end();

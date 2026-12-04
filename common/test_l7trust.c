@@ -415,12 +415,42 @@ test_listener_rule(void)
         strcmp(out, "203.0.113.5") == 0 && skipped == 1,
         "and steps past the hop between two of ours");
 
+  /* A peer outside every range, carrying a chain it wrote itself: the peer is
+   * the origin, exactly as at an edge listener. Only a peer we trust can
+   * vouch for the hops to its left. */
+  l7_hop_list_from_xff("198.51.100.66", &hops);
+  CHECK(l7_origin_for_listener(&hops, r, n, "203.0.113.9",
+                               out, sizeof(out), &skipped) == 0 &&
+        strcmp(out, "203.0.113.9") == 0 && skipped == 0,
+        "a peer outside the ranges is the origin, whatever chain it sent");
+  l7_hop_list_from_xff("198.51.100.66, 10.0.0.6", &hops);
+  CHECK(l7_origin_for_listener(&hops, r, n, "203.0.113.9",
+                               out, sizeof(out), &skipped) == 0 &&
+        strcmp(out, "203.0.113.9") == 0 && skipped == 0,
+        "even when the chain it sent ends in an address of ours");
+
   /* A direct connection to a listener that does have ranges. */
   l7_hop_list_from_xff("", &hops);
   CHECK(l7_origin_for_listener(&hops, r, n, "203.0.113.5",
                                out, sizeof(out), &skipped) == 0 &&
         strcmp(out, "203.0.113.5") == 0 && skipped == 0,
         "a direct connection to such a listener is still the peer");
+}
+
+/* Whether the listener extends the inbound chain (a trusted peer) or
+ * replaces it with the peer (anyone else). */
+static void
+test_chain_extends(void)
+{
+  static const char *cidrs[] = { "10.0.0.0/8" };
+  l7_trusted_range_t r[1];
+  uint8_t n = ranges_of(r, cidrs, 1);
+
+  CHECK(l7_chain_extends(r, n, "10.0.0.7"), "a peer inside the ranges extends the chain");
+  CHECK(!l7_chain_extends(r, n, "203.0.113.9"), "a peer outside the ranges replaces it");
+  CHECK(!l7_chain_extends(NULL, 0, "10.0.0.7"), "no ranges: every peer replaces it");
+  CHECK(!l7_chain_extends(r, n, NULL), "no peer address replaces it");
+  CHECK(!l7_chain_extends(r, n, "2001:db8::1"), "an IPv6 peer replaces it");
 }
 
 int
@@ -433,6 +463,7 @@ main(void)
   test_chain_append();
   test_chain_append_lines();
   test_listener_rule();
+  test_chain_extends();
   printf("=== results: %d/%d passed ===\n", checks - failures, checks);
   return failures ? 1 : 0;
 }
