@@ -1618,6 +1618,7 @@ test_sync: test_sockproxy_sync_emit
 
 clean:
 	rm -f test_pd_request_limit_bin test_pd_refusal_bin
+	rm -f test_sockproxy_mcp_legacy
 	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle
 
 # Phase 93-06 build-hygiene (see DEPFLAGS above): pull in the gcc-generated header
@@ -1641,10 +1642,10 @@ test_security_ipv6: test_security_ipv6.c security_ipv6.h
 	$(CC) -Wall -Wextra -Werror -o $@ test_security_ipv6.c
 	./$@
 
-# Modern MCP protocol/framing regressions. These portable tests do not
-# substitute for Gateway HTTP/1.1 and HTTP/2 traffic verification.
+# MCP protocol/framing component checks. Gateway HTTP/1.1 and HTTP/2 traffic
+# verification uses the integration scenarios.
 .PHONY: test_mcp
-test_mcp: test_sockproxy_mcp test_sockproxy_mcp_capture test_sockproxy_mcp_rr
+test_mcp: test_mcp_legacy test_sockproxy_mcp test_sockproxy_mcp_capture test_sockproxy_mcp_rr
 	./test_sockproxy_mcp
 	./test_sockproxy_mcp_capture
 	./test_sockproxy_mcp_rr
@@ -1652,6 +1653,13 @@ test_mcp: test_sockproxy_mcp test_sockproxy_mcp_capture test_sockproxy_mcp_rr
 	CC="$(CC)" python3 test_sockproxy_mcp_retry.py
 	CC="$(CC)" python3 test_sockproxy_mcp_async_retry.py
 	CC="$(CC)" python3 test_sockproxy_cb_concurrent.py
+
+.PHONY: test_mcp_legacy
+test_mcp_legacy: test_sockproxy_mcp_legacy
+	./test_sockproxy_mcp_legacy
+
+test_sockproxy_mcp_legacy: test_sockproxy_mcp_legacy.c sockproxy_mcp_legacy.h sockproxy_mcp_capture.h sockproxy_mcp.h sockproxy_json_unescape.h
+	$(CC) -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $<
 
 test_sockproxy_mcp: test_sockproxy_mcp.c sockproxy_mcp.h
 	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ $<
