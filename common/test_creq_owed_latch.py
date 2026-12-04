@@ -71,7 +71,9 @@ typedef struct {
   uint8_t rid_fwd;
   uint8_t rid_prev_owed;         /* an earlier answer was owed when the request began */
   uint16_t metric_response_status;
+  struct { int armed; } l7_hdr;  /* the header-completion clock */
 } proxy_fd_ent_t;
+static inline void sp_hdr_disarm(void *c) { ((struct { int armed; } *)c)->armed = 0; }
 #define RID_FWD_TAKEN     0x01
 #define RID_FWD_UNSURE    0x02
 #define RID_FWD_PREV_SEEN 0x04
@@ -79,7 +81,8 @@ static char rid_at_record[64];
 static unsigned notes, denies, writes, mcp, shut_rdwr, parsed;
 static int hold;
 static int shutdown(int fd, int how) { (void)fd; assert(how == SHUT_RDWR); shut_rdwr++; return 0; }
-static int sp_client_eof_keep(proxy_fd_ent_t *pfe) { (void)pfe; return hold; }
+/* As the production hold: bytes left in the buffer are a residue, never held. */
+static int sp_client_eof_keep(proxy_fd_ent_t *pfe) { return hold && pfe->rcv_off == 0; }
 static int sp_mcp_enabled(proxy_fd_ent_t *pfe) { (void)pfe; return 0; }
 static int sp_mcp_h1_refuse(proxy_fd_ent_t *pfe, int s) { (void)pfe; (void)s; mcp++; return -1; }
 static int proxy_note_local_refusal(proxy_fd_ent_t *pfe, uint16_t s) { (void)pfe; (void)s; notes++; return 1; }
@@ -108,6 +111,7 @@ static void owed(const char *what, int ai, int held, int r2) {
   atomic_store(&c.cresp_forwarded, 3);   /* 2 answered, 1 owed, 1 framed by this read */
   atomic_store(&c.cresp_completed, 1);
   reset(); hold = held;
+  c.l7_hdr.armed = 1;
   int rc;
 #ifdef HAVE_END_OWED
   rc = r2 ? sp_l7_end_owed(&c, 2) : sp_h1_framing_refuse(&c, CREQ_REFUSE, HPE_INVALID_METHOD, 2);
@@ -122,6 +126,7 @@ static void owed(const char *what, int ai, int held, int r2) {
   assert(shut_rdwr == (held ? 0u : 1u));
   for (int e = 0; e < 64; e++) assert(read_event(&c) == -1);
   assert(parsed == 0);
+  if (!r2) assert(c.l7_hdr.armed == 0);   /* no header deadline on a latched, held connection */
   printf("ok %s\n", what);
 }
 int main(void) {
