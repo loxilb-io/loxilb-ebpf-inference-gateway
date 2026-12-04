@@ -1360,6 +1360,32 @@ test_creq_block: test_creq_block.c sockproxy_creq_block.h sockproxy_h1_hdr.h soc
 .PHONY: test_creq
 test_creq: test_creq_block
 	./test_creq_block
+	python3 test_h1_refusal_keep.py
+
+# The request framer and the routing parser end a request's head, and the
+# request, at the same byte for every input (two llhttp parsers set up as the
+# gateway sets them up). Address and undefined-behaviour sanitizers on.
+test_h1_head_agree: test_h1_head_agree.c llhttp.c httpapi.c http.c
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -c -o test_h1_head_agree.to $< -I.
+	$(CC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ test_h1_head_agree.to llhttp.c httpapi.c http.c -I.
+	rm -f test_h1_head_agree.to
+
+.PHONY: test_h1agree
+test_h1agree: test_h1_head_agree
+	./test_h1_head_agree
+
+# The routing parser never sees part of a head: driven with the real llhttp
+# framer and the creq_block state over reads cut at every byte, every URL and
+# header field reaches the routing parser in one callback. Address and
+# undefined-behaviour sanitizers on.
+test_h1_route_gate: test_h1_route_gate.c sockproxy_creq_block.h llhttp.c httpapi.c http.c
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -c -o test_h1_route_gate.to $< -I.
+	$(CC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ test_h1_route_gate.to llhttp.c httpapi.c http.c -I.
+	rm -f test_h1_route_gate.to
+
+.PHONY: test_h1gate
+test_h1gate: test_h1_route_gate
+	./test_h1_route_gate
 
 # The refusal mark (sockproxy_refusal_mark.h): the stage a gateway-written
 # refusal names and the request ID it echoes, whole or absent; the mark

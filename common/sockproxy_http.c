@@ -10406,6 +10406,7 @@ handle_on_message_begin(llhttp_t* parser)
     pfe->http_content_type_field = 0;
     pfe->http_body_media = 0;
     pfe->http_content_type_count = 0;
+    pfe->host_lines = pfe->host_val = 0;
     pfe->http_corr_field = 0;
     pfe->json_guard_active = pfe->json_guard_streaming = 0;
     pfe->json_guard_chunked = pfe->json_guard_tail_len = 0;
@@ -10730,12 +10731,20 @@ sp_fc_route_eligible(void *ctx, int ep)
 /* Whether a refusal may leave this connection open for its next request:
  * only when the whole request body sits in the buffer (the parser saw the
  * message complete and nothing was streamed), so no unread bytes are left
- * that the next parse would take for a new request. */
+ * that the next parse would take for a new request. And only when the
+ * framer holds no request past the refused one: the kept reset empties the
+ * buffer, which would drop that request unanswered and let the next answer
+ * be read as its own. */
 static int
 sp_h1_refusal_keeps_connection(const proxy_fd_ent_t *pfe)
 {
+  proxy_fd_ent_t *c = (proxy_fd_ent_t *)pfe;
+  uint32_t framed = atomic_load_explicit(&c->cresp_forwarded, memory_order_relaxed) -
+                    atomic_load_explicit(&c->cresp_completed, memory_order_relaxed);
+
   return pfe->odir == 0 && !pfe->h2_session && pfe->http_body_complete &&
-         !pfe->is_streamable && !pfe->reap_resp;
+         !pfe->is_streamable && !pfe->reap_resp &&
+         !pfe->creq_blk.open && framed <= 1;
 }
 
 /* Per-request state after a refusal that keeps the connection: what the
@@ -10778,7 +10787,7 @@ sp_h1_kept_request_reset(proxy_fd_ent_t *pfe)
   /* The slot carries the next request: the EPP stream of the previous one
    * must be over (reported) by now; if not, the abort goes out here. */
   epp_request_end(pfe);
-  llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+  llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
 }
 
 /* Park this connection until a unit frees: reads paused, HUP-only interest
@@ -11695,6 +11704,10 @@ sp_h1_json_refuse(proxy_fd_ent_t *pfe, const char *code)
   {
     const char *msg = strcmp(code, "invalid_model_field") == 0 ?
       "model must be a JSON string of at most 127 bytes" :
+      strcmp(code, "header_name_too_long") == 0 ?
+      "a header name is longer than the gateway reads" :
+      strcmp(code, "duplicate_host") == 0 || strcmp(code, "empty_host") == 0 ?
+      "a request carries one Host header, with a value" :
       "ambiguous or invalid JSON request";
 
     if (pfe->json_guard_streaming) {
@@ -11839,6 +11852,15 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
   return 0;
 }
 
+/* A request head the gateway does not read as sent (a header name longer
+ * than it keeps, a second or an empty Host): refused 400 before any byte of
+ * it is relayed, and the connection closed. */
+static int
+sp_h1_head_refuse(proxy_fd_ent_t *pfe, const char *code)
+{
+  return sp_mcp_enabled(pfe) ? sp_mcp_h1_refuse(pfe, 400) : sp_h1_json_refuse(pfe, code);
+}
+
 static int
 handle_on_headers_complete(llhttp_t* parser)
 {
@@ -11860,6 +11882,8 @@ handle_on_headers_complete(llhttp_t* parser)
                               parser->content_length : 0;
   }
   pfe->http_hdrs_done = 1;
+  if (pfe->odir == 0 && pfe->host_lines == 1 && !pfe->host_val)
+    return sp_h1_head_refuse(pfe, "empty_host");
   if (pfe->odir == 0 && pfe->http_content_type_count > 1 && !sp_mcp_enabled(pfe))
     return sp_h1_json_refuse(pfe, "duplicate_content_type");
   pfe->json_guard_chunked = (parser->flags & F_CHUNKED) != 0;
@@ -12660,7 +12684,12 @@ creq_parser_init(proxy_fd_ent_t *pfe)
  *
  * It also leaves, in creq_blk.hdr_block, where this read stands in its
  * request (sockproxy_creq_block.h). The relay path asks that before it
- * treats a read as a header block; a blank line in a body is not one. */
+ * treats a read as a header block; a blank line in a body is not one. The
+ * parse phase asks creq_block_route_gate() before the routing parser runs.
+ *
+ * test_h1_route_gate.c copies this function's framer lines (begin, execute,
+ * on an error re-init and read_end(0), else read_end(1), and the buffer-start
+ * latch): a change here is a change there. */
 static void
 creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
 {
@@ -12673,6 +12702,8 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     creq_parser_init(client);
   }
   creq_block_read_begin(&client->creq_blk);
+  if (client->rcv_off == 0)
+    creq_block_buf_start(&client->creq_blk);
   /* Before this read's requests are counted: what a connection whose pool
    * is gone still owes answers for (sockproxy_held_conn.h). */
   client->creq_fwd_at_read = atomic_load_explicit(&client->cresp_forwarded, memory_order_relaxed);
@@ -13188,11 +13219,18 @@ handle_header_name(llhttp_t *parser, const char *at, size_t length)
   if (pfe->odir == 0 && !pfe->http_hdrs_done)
     sp_h1_header_span(pfe, at, length);
 
+  /* Each value is credited to the name before it (last_header_name). A
+   * name the gateway cannot keep would leave the previous one there. */
+  if (pfe->odir == 0 && length >= sizeof(pfe->last_header_name))
+    return sp_h1_head_refuse(pfe, "header_name_too_long");
   if (length >= sizeof(str)-1) {
     return 0;
   }
   strncpy(str, at, length);
   str[length] = '\0';
+  if (pfe->odir == 0 && length == 4 && !strcasecmp(str, "Host") &&
+      ++pfe->host_lines > 1)
+    return sp_h1_head_refuse(pfe, "duplicate_host");
 
 #ifdef HAVE_PROXY_EXTRA_DEBUG
   // Debug log for header name parsing
@@ -13263,7 +13301,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   /* X-Request-Id is the request's correlation key: stored in vllm_request_id
    * for the audit trail, the echo on a gateway-written answer and P/D
    * propagation. */
-  if (!strncasecmp("X-Request-Id", pfe->last_header_name, 12)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Request-Id")) {
     size_t copy_len = length < sizeof(pfe->vllm_request_id) - 1
                     ? length : sizeof(pfe->vllm_request_id) - 1;
     memcpy(pfe->vllm_request_id, at, copy_len);
@@ -13283,7 +13321,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
     // ROUTE 1: Cookie-specific extraction (cookie:NAME)
     if (strncmp(pfe->session_header_name, "cookie:", 7) == 0) {
       // Only process Cookie header
-      if (!strncasecmp("Cookie", pfe->last_header_name, 6)) {
+      if (!strcasecmp(pfe->last_header_name, "Cookie")) {
         const char *cookie_name = pfe->session_header_name + 7;  // Skip "cookie:"
 
         // Build full Cookie header string for parsing
@@ -13336,7 +13374,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
                pfe->fd, pfe->last_header_name);
 #endif
       // Only process Authorization header
-      if (!strncasecmp("Authorization", pfe->last_header_name, 13)) {
+      if (!strcasecmp(pfe->last_header_name, "Authorization")) {
 #ifdef HAVE_PROXY_EXTRA_DEBUG
         log_debug("[BASICAUTH_MATCH] fd=%d: Authorization header matched, value length=%zu",
                  pfe->fd, length);
@@ -13409,7 +13447,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
 
   // Criterion A: Extract X-Model header for model-based endpoint pool selection
   // Priority: X-Model header (fast path) > JSON body "model" field > "" (wildcard)
-  if (!strncasecmp("X-Model", pfe->last_header_name, 7)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Model")) {
     if (length > 0 && length < sizeof(pfe->x_model_header)) {
       strncpy(pfe->x_model_header, at, length);
       pfe->x_model_header[length] = '\0';
@@ -13431,7 +13469,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
     sp_ttl_hint_val(&pfe->ttl_hint, at, length);
 
   // AI Gateway: Extract X-Api-Key header for data-plane enforcement
-  if (!strncasecmp("X-Api-Key", pfe->last_header_name, 9)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Api-Key")) {
     if (length > 0 && length < sizeof(pfe->x_api_key_raw)) {
       strncpy(pfe->x_api_key_raw, at, length);
       pfe->x_api_key_raw[length] = '\0';
@@ -13452,7 +13490,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   // above. A value over the 4 KB cap is NOT stored truncated: a truncated
   // JWT would fail verification anyway, but as an indistinguishable
   // bad_signature — the oversize flag keeps the 401 reason honest.
-  if (!strncasecmp("Authorization", pfe->last_header_name, 13)) {
+  if (!strcasecmp(pfe->last_header_name, "Authorization")) {
     if (!pfe->bearer_capturing) {
       pfe->bearer_capturing = 1;
       pfe->bearer_len = 0;
@@ -13474,7 +13512,9 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
 
   // FIXED: Properly match Host header using last_header_name instead of flawed http_hok/http_hvok logic
   // This prevents capturing wrong header values (e.g., User-Agent) as the hostname
-  if (!strncasecmp("Host", pfe->last_header_name, 4)) {
+  if (!strcasecmp(pfe->last_header_name, "Host")) {
+    if (pfe->odir == 0 && length > 0)
+      pfe->host_val = 1;
     if (length < sizeof(pfe->host_url)) {
       strncpy(pfe->host_url, at, length);
       pfe->host_url[length] = '\0';
@@ -13486,7 +13526,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   // Parse W3C Trace Context traceparent header (: Protocol Analyzer)
   // Format: 00-<trace_id>-<parent_id>-<flags>
   // Example: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
-  if (!strncasecmp("traceparent", pfe->last_header_name, 11)) {
+  if (!strcasecmp(pfe->last_header_name, "traceparent")) {
     if (is_tracing_enabled()) {
       char header_buf[128];
       if (length < sizeof(header_buf) - 1) {
@@ -13934,7 +13974,7 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   npfe1->settings.on_header_value_complete = sp_h1_header_value_complete;
   npfe1->settings.on_url = handle_url;
   npfe1->settings.uarg = npfe1;
-  llhttp_init(&npfe1->parser, HTTP_BOTH, &npfe1->settings);
+  llhttp_init(&npfe1->parser, HTTP_REQUEST, &npfe1->settings);
   
 #ifdef HAVE_PROXY_EXTRA_DEBUG
   log_debug("[HTTP_PARSER_INIT] fd=%d: Parser initialized, ready for HTTP data", new_sd);
@@ -14508,7 +14548,7 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
     }
 
     if (!pfe->json_guard_streaming)
-      llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+      llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
 
     /* The backend now owns this request, so until its response is framed the
      * client is owed an answer. A half-close arriving in that window must not
@@ -14926,7 +14966,7 @@ sp_h1_json_stream_read(proxy_fd_ent_t *pfe, const uint8_t *data, size_t len,
     pfe->json_guard_chunked = 0;
     pfe->stream_body_remaining = 0;
     pfe->http_hdrs_done = pfe->http_pok = pfe->http_body_complete = 0;
-    llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+    llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
   }
   return 0;
 }
@@ -15218,6 +15258,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           continue;
         memmove(pfe->rcvbuf, pfe->rcvbuf + consumed, (size_t)rc - consumed);
         rc -= (int)consumed;
+        creq_block_rebase(&pfe->creq_blk);
       }
       if (pfe->stream_body_remaining > 0 && rc > 0) {
         if (pfe->rfd[0] <= 0) {
@@ -15246,6 +15287,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if ((size_t)rc > sb_take) {
           memmove(pfe->rcvbuf, pfe->rcvbuf + sb_take, (size_t)rc - sb_take);
           rc = (int)((size_t)rc - sb_take);
+          creq_block_rebase(&pfe->creq_blk);
           /* fall through: remaining bytes start the next request (parse) */
         } else {
 #if defined(HAVE_SOCKOPS)
@@ -15446,7 +15488,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                * HEADERS, and until then the h2 branch times from the first
                * byte. */
               pfe->parsed_off = 0;
-              llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+              llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
               if (proxy_h2_handle_client_data(pfe) < 0) {
                 proxy_h2_client_end_mark(pfe, SP_H2_END_SESSION_ERROR, 0, NULL);
                 log_error("[HTTP/2] fd=%d: Failed to handle client data", fd);
@@ -15472,6 +15514,29 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             if (data_preview[i] < 32 || data_preview[i] > 126) data_preview[i] = '.';
           }
         }
+
+        /* The routing parser decides on the fields its callbacks hand it,
+         * and hands a field that spans two reads as two pieces. So it is
+         * fed a head only once the framer, fed every read above, has seen
+         * that head end, and never a read the framer refused or a buffer
+         * that begins inside a request (sockproxy_creq_block.h).
+         * `fresh`: the routing parser would begin a request at the buffer's
+         * first byte. Not when it is inside a message (a body read after
+         * the head was forwarded; test_h1_route_gate pins this term). Not
+         * when it has parsed part of this buffer already (parsed_off > 0):
+         * it then continues a buffer whose start the gate has judged. No
+         * row pins the parsed_off term; no path found reaches the gate
+         * with parsed_off > 0 outside a message in a buffer whose start was
+         * not latched. It is kept so that such a path is not refused. */
+        int route_gate = creq_block_route_gate(&pfe->creq_blk,
+            pfe->parsed_off == 0 && pfe->parser.finish != HTTP_FINISH_UNSAFE);
+        /* Under WAIT the routing parser has not begun the request whose head
+         * is arriving, so its message begin has not armed the header clock,
+         * and http_hdrs_done is still the request before it. The clock
+         * follows the framer's head here: armed while a head is open. */
+        if (route_gate == CREQ_ROUTE_WAIT && pfe->creq_blk.in_head &&
+            !sp_hdr_armed(&pfe->l7_hdr))
+          proxy_hdr_arm(pfe, time(NULL), -1);
 
         // Reset flags before parsing
         if (pfe->parsed_off == 0)
@@ -15501,8 +15566,13 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                   fd, to_parse, pfe->parsed_off, parse_preview);
 #endif
 
-        enum llhttp_errno err = llhttp_execute(&pfe->parser,
-                                (char *)pfe->rcvbuf + pfe->parsed_off, to_parse);
+        /* WAIT parses nothing and leaves parsed_off: the read takes the
+         * partial-request path, as an unfinished head always has. REFUSED
+         * takes the parse-error path below without running the parser. */
+        enum llhttp_errno err = route_gate == CREQ_ROUTE_WAIT ? HPE_OK :
+                                route_gate == CREQ_ROUTE_REFUSED ? HPE_USER :
+            llhttp_execute(&pfe->parser,
+                           (char *)pfe->rcvbuf + pfe->parsed_off, to_parse);
 
         if (sp_mcp_enabled(pfe) && err == HPE_PAUSED) {
           const char *end = llhttp_get_error_pos(&pfe->parser);
@@ -15528,7 +15598,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         }
 
         // Update how much we've parsed
-        pfe->parsed_off = pfe->rcv_off;
+        if (route_gate == CREQ_ROUTE_PARSE)
+          pfe->parsed_off = pfe->rcv_off;
 
         /* llhttp reports the Host callbacks only while parsing the headers.
          * A continuation read of the same request — an oversize JSON request
@@ -15549,7 +15620,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
            * Keyed on the header block being complete, not on http_hok: that flag
            * flips on the first "Host:" name, so a slowloris that sends "Host:" first
            * had its anchor cleared on its first partial read and was never dropped. */
-          if (pfe->http_hdrs_done) {
+          if (pfe->http_hdrs_done && route_gate != CREQ_ROUTE_WAIT) {
             sp_hdr_disarm(&pfe->l7_hdr);
             /* arm the member-data idle baseline. The request is now fully received and
              * about to be relayed to the member, so the timeoutMemberData deadline must start counting
@@ -16126,7 +16197,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           pd_cleanup(pfe);
           pfe->pd_phase = PD_PHASE_NONE;
 
-          llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+          llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
           phurl = NULL;
         }
 

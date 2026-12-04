@@ -184,6 +184,12 @@ jobs:
       - name: A request's header block is edited once and a body read never (request framer state, header edits; ASan + UBSan)
         run: make -C common test_creq
 
+      - name: The request framer and the routing parser end every head and request at the same byte (ASan + UBSan)
+        run: make -C common test_h1agree
+
+      - name: The routing parser is handed a request's head only whole, never part of one (ASan + UBSan)
+        run: make -C common test_h1gate
+
       - name: The refusal mark (stage and request ID on a gateway-written refusal, whole or absent; a backend's X-Loxilb-Refusal-* removed from a response head; ASan + UBSan)
         run: make -C common test_refmark
 

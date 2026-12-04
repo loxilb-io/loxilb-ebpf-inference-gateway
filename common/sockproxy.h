@@ -1485,6 +1485,8 @@ struct proxy_fd_ent {
   uint8_t http_is_post;    // 1 = the request line's method is POST (capacity
                            // permits apply to inference POSTs only)
   char last_header_name[128];
+  uint8_t host_lines;      // Host lines in this request's head (exact name)
+  uint8_t host_val;        // 1 = one of them had a non-empty value
   struct sp_mcp_capture *mcp_capture; /* Allocated only on explicit MCP H1 rules. */
   _Atomic uint8_t mcp_inflight; /* H1 permits one request until its response is framed. */
   uint8_t mcp_retry_pending; /* Only a failed, not yet connected H1 backend leg. */
