@@ -384,6 +384,66 @@ test_upgrade(void)
         "a body that says Connection: Upgrade: no upgrade");
 }
 
+
+/* ---- the header clock while the gate waits (handle_client_data) ----
+ * The read path's two steps on the clock, in its order, for one read at
+ * `now` (whole seconds, the clock's resolution), deadline 3 s: the judgment
+ * before the parse (a head the routing parser is in), then the arm while the
+ * gate waits. The routing parser's
+ * own steps (its message begin arms an unarmed clock, its headers complete
+ * disarms it) are taken when the gate lets it parse. */
+typedef struct clk { int armed; long start; int hdrs_done; } clk_t;
+
+static int
+clk_read(conn_t *c, clk_t *k, const char *rd, long now)
+{
+  feed(c, rd, strlen(rd));
+  int gate = creq_block_route_gate(&c->blk, 0);
+  if (k->armed && !k->hdrs_done && now - k->start > 3)
+    return -1;                                   /* refused at the deadline */
+  if (creq_block_clock_restart(&c->blk, gate, k->armed)) {
+    k->armed = 1;
+    k->start = now;
+  }
+  if (gate == CREQ_ROUTE_PARSE && !c->blk.in_head) {
+    k->hdrs_done = 1;                            /* the routing parser saw the head end */
+    k->armed = 0;
+  }
+  return 0;
+}
+
+static void
+test_hdr_clock(void)
+{
+  conn_t c;
+  clk_t k;
+
+  printf("the header clock while the gate waits:\n");
+  /* a: head A takes 2.5 s; the read that completes it begins head B, which
+   * completes 1 s later. */
+  conn_init(&c); memset(&k, 0, sizeof(k));
+  CHECK(clk_read(&c, &k, "GET /ok HTTP/1.1\r\nHo", 0) == 0 && k.armed && k.start == 0,
+        "a: head A's first read starts the clock");
+  CHECK(clk_read(&c, &k, "st: a\r\n\r\nGET /ok HTTP/1.1\r\nHo", 2) == 0 && k.start == 2,
+        "a: the read that ends A and begins B restarts the clock for B");
+  CHECK(clk_read(&c, &k, "st: a\r\n\r\n", 4) == 0,
+        "a: B, complete 2 s after it began, is not refused (A began 4 s ago)");
+  /* the body upload is never judged */
+  conn_init(&c); memset(&k, 0, sizeof(k));
+  clk_read(&c, &k, "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\n\r\n", 0);
+  int ok = 1;
+  for (long t = 1; t <= 40; t++)
+    ok &= clk_read(&c, &k, "x", t / 4) == 0 && !k.armed;
+  CHECK(ok, "a 40-byte body one byte per read over 10 s: never judged, no clock");
+  /* one head over many reads keeps its first start */
+  conn_init(&c); memset(&k, 0, sizeof(k));
+  clk_read(&c, &k, "GET /ok HTT", 0);
+  clk_read(&c, &k, "P/1.1\r\n", 1);
+  clk_read(&c, &k, "Host: a\r\n", 2);
+  CHECK(k.start == 0, "a head over three reads keeps the start of its first byte");
+  CHECK(clk_read(&c, &k, "X-A: b\r\n", 4) == -1, "and is refused once it is older than the deadline");
+}
+
 int
 main(void)
 {
@@ -393,6 +453,7 @@ main(void)
   test_recovers_after_garbage();
   test_every_cut();
   test_upgrade();
+  test_hdr_clock();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

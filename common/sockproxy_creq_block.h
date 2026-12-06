@@ -162,4 +162,15 @@ creq_block_route_gate(const creq_block_t *b, int fresh)
   return CREQ_ROUTE_PARSE;
 }
 
+/* The header clock while the gate waits. The routing parser has not begun
+ * the head the framer is in, so the clock follows the framer's head: after
+ * the gate, the clock starts now when the gate waits on a head that has no
+ * clock yet, or on one that began in this read (the head before it ended in
+ * this read, on its own clock). */
+static inline int
+creq_block_clock_restart(const creq_block_t *b, int gate, int armed)
+{
+  return gate == CREQ_ROUTE_WAIT && b->in_head && (!armed || b->rd_msgs > 0);
+}
+
 #endif /* __SOCKPROXY_CREQ_BLOCK_H__ */

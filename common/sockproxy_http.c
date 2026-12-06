@@ -15533,9 +15533,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         /* Under WAIT the routing parser has not begun the request whose head
          * is arriving, so its message begin has not armed the header clock,
          * and http_hdrs_done is still the request before it. The clock
-         * follows the framer's head here: armed while a head is open. */
-        if (route_gate == CREQ_ROUTE_WAIT && pfe->creq_blk.in_head &&
-            !sp_hdr_armed(&pfe->l7_hdr))
+         * follows the framer's head here: armed while a head is open, and
+         * started again when the head it waits on began in this read. */
+        if (creq_block_clock_restart(&pfe->creq_blk, route_gate,
+                                     sp_hdr_armed(&pfe->l7_hdr)))
           proxy_hdr_arm(pfe, time(NULL), -1);
 
         // Reset flags before parsing
