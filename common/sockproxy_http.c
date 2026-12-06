@@ -16085,6 +16085,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                        pfe->http_pok, pfe->http_hok, pfe->http_body_complete, pfe->http_content_length);
               log_error("   Parsed: %zu bytes, Content-Length: %zu, Body complete: %d",
                        pfe->parsed_off, pfe->http_content_length, pfe->http_body_complete);
+              shutdown(pfe->fd, SHUT_RDWR);   /* the -1 alone only ends this read */
               return -1; // Restart
             }
           }
