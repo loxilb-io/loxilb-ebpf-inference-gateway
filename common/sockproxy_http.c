@@ -103,6 +103,7 @@
 #include "sockproxy_refusal_mark.h"
 #include "sockproxy_conv_hdr.h"
 #include "sockproxy_mcp_capture.h"
+#include "sockproxy_mcp_mailbox.h"
 
 #ifdef HAVE_MTLS
 #include "sockproxy_mtls.h"
@@ -3969,7 +3970,8 @@ sp_radix_log(const proxy_epval_t *tepval, const sp_radix_prev_t *pv, int rc)
 }
 
 int
-proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
+proxy_add_entry_mcp(proxy_ent_t *new_ent, proxy_arg_t *arg,
+                    const struct sp_mcp_install_v1 *install)
 {
   int lsd;
   void *ssl_ctx = NULL;
@@ -3978,11 +3980,24 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   proxy_epval_t *tepval;
   proxy_map_ent_t *ent = proxy_struct->head;
   proxy_fd_ent_t *fd_ctx;
+  uint32_t mcp_profile_id = 0;
+
+  if (install) {
+    int rc = sp_mcp_install_check(install, arg->_id);
+    if (rc || arg->mcp_stateless)
+      return rc ? rc : -EINVAL;
+    mcp_profile_id = install->mcp_authz_id;
+  }
 
   PROXY_LOCK();
 
   while (ent) {
     if (cmp_proxy_ent(&ent->key, new_ent)) {
+      const sp_pool_index_t *current = sp_pool_index(ent);
+      if (current && (current->mcp_mode == SP_MCP_MANAGED_2025) != (mcp_profile_id != 0)) {
+        PROXY_UNLOCK();
+        return -EINVAL;
+      }
       /* A listener kept without rules holds no arguments. The frontend
        * context of the rule that takes it over is built before anything of
        * the listener is touched, and put in service once nothing below can
@@ -4119,6 +4134,8 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
          * on every tick, so requests already waiting get the new value. */
         tepval->pd_prefill_timeout_sec = arg->pd_prefill_timeout_sec;
         sp_fc_warm_returning(tepval, fc_old_eps, fc_old_n);
+        if (mcp_profile_id)
+          sp_pool_mcp_publish(tepval, mcp_profile_id);
         /* A delete whose index could not be built left its pool to the
          * readers: any change of the listener lets go of it. */
         if (ent->val.pools_waiting)
@@ -4422,6 +4439,8 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
         /* Workers find the pool once the index is published. Should it not
          * be built, the pool leaves the table again and goes the way of a
          * deleted one, so the rule is neither served nor listed. */
+        if (mcp_profile_id)
+          sp_pool_mcp_publish(tepval, mcp_profile_id);
         if (sp_pool_link(ent, tepval) != 0) {
           sp_pool_unlinked(tepval);
           proxy_takeover_drop(&takeover);
@@ -4871,6 +4890,8 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   /* Should the index not be built, the pool goes the way of a deleted one
    * and the listener stays up with no pool, as after its last rule's
    * delete: the caller is told, and nothing serves the rule. */
+  if (mcp_profile_id)
+    sp_pool_mcp_publish(tepval, mcp_profile_id);
   int ix_rc = sp_pool_link(node, tepval);
   if (ix_rc != 0)
     sp_pool_unlinked(tepval);
@@ -4884,6 +4905,12 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   PROXY_UNLOCK();
 
   return ix_rc == 0 ? 0 : -ENOMEM;
+}
+
+int
+proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
+{
+  return proxy_add_entry_mcp(new_ent, arg, NULL);
 }
 
 int

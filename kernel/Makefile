@@ -60,6 +60,11 @@ test_nat_map_abi_kernel: test_nat_map_abi_kernel.c llb_map_abi.h $(OBJECT_LIBBPF
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -I$(LIBBPF_DIR) -g -o test_nat_map_abi_kernel test_nat_map_abi_kernel.c $(OBJECT_LIBBPF) -lelf -lz
 	./test_nat_map_abi_kernel
 
+# Build against the paired production archive with HAVE_MTLS=1. Run separately
+# with isolated /opt and /var/log and a private loopback network namespace.
+test_mcp_managed_install: test_mcp_managed_install.c $(USER_TARGETS_LIB) $(OBJECT_LIBBPF)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(USER_TARGETS_LIB) $(LIBS)
+
 .PHONY: test_l4_trace_helper_compat
 test_l4_trace_helper_compat: $(TC_OBJ) test_l4_trace_helper_compat.sh
 	sh ./test_l4_trace_helper_compat.sh llb_ebpf_main.o

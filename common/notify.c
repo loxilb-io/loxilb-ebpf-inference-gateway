@@ -1166,6 +1166,15 @@ notify_worker_id(void)
   return sp_worker_id;
 }
 
+int
+notify_current_wake_fd(void *ctx)
+{
+  const notify_ctx_t *nctx = ctx;
+  int worker = notify_worker_id();
+  return nctx && worker >= 0 && worker < nctx->n_thrs ?
+         nctx->poll_ctx[worker].wake_fd : -1;
+}
+
 static void *
 notify_run_worker(void *arg)
 {

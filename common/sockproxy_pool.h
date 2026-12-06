@@ -48,6 +48,7 @@ typedef struct sp_pool_index {
   uint32_t n;                          /* pools, in the table's insertion order */
   uint32_t mask;                       /* key slots - 1 (a power of two) */
   uint32_t n_wildcard;                 /* pools whose host is "*.<suffix>" */
+  uint8_t mcp_mode;
   struct proxy_epval *first;           /* the table's head: order[0] */
   struct proxy_epval **order;
   struct sp_pool_index_slot {
@@ -56,6 +57,20 @@ typedef struct sp_pool_index {
   } *slot;
   sp_qsbr_work_t work;
 } sp_pool_index_t;
+
+struct sp_mcp_rule_binding {
+  uint32_t rule_id, profile_id;
+};
+
+/* The writer holds PROXY_LOCK. Readers borrow the selected pool and index
+ * under QSBR. A successful select takes a hold that its caller must put. */
+struct proxy_epval *sp_pool_mcp_select(const struct proxy_map_ent *ent,
+                                      const char *host, const char *path,
+                                      struct sp_mcp_rule_binding *binding);
+void sp_pool_mcp_publish(struct proxy_epval *pool, uint32_t profile_id);
+int sp_pool_mcp_managed(const struct proxy_epval *pool);
+int sp_pool_mcp_capture(const struct proxy_map_ent *ent, const sp_pool_index_t *index,
+                        struct proxy_epval *pool, struct sp_mcp_rule_binding *binding);
 
 /* A new pool with one reference, the table's. NULL when out of memory. */
 struct proxy_epval *sp_pool_alloc(void);

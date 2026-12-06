@@ -1523,6 +1523,10 @@ void llb_collect_map_stats(int tbl);
 int llb_fetch_pol_map_stats(int tid, uint32_t e, void *ppass, void *pdrop);
 void llb_clear_map_stats(int tbl, __u32 idx);
 int llb_add_map_elem(int tbl, void *k, void *v);
+struct sp_mcp_install_v1;
+int32_t llb_add_proxy_mcp_v1(const struct dp_nat_key *key,
+                            const struct dp_proxy_tacts *action,
+                            const struct sp_mcp_install_v1 *install);
 int llb_del_map_elem_wval(int tbl, void *k, void *v);
 int llb_del_map_elem(int tbl, void *k);
 void llb_map_loop_and_delete(int tbl, dp_map_walker_t cb, dp_map_ita_t *it);

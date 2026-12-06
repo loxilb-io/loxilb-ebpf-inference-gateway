@@ -2659,7 +2659,10 @@ int proxy_find_ep(uint32_t xip, uint16_t xport, uint8_t protocol,
 #define PROXY_ADD_ETLS (-EKEYREJECTED)
 /* On a non-zero return nothing of the rule is installed and arg stays with the
  * caller. On 0 for a new listener the entry keeps arg until it is deleted. */
+struct sp_mcp_install_v1;
 int proxy_add_entry(struct proxy_ent *new_ent, struct proxy_arg *arg);
+int proxy_add_entry_mcp(struct proxy_ent *new_ent, struct proxy_arg *arg,
+                        const struct sp_mcp_install_v1 *install);
 int proxy_delete_entry(struct proxy_ent *ent, struct proxy_arg *arg);
 /* The backend TLS policy a listener has installed, for reporting. */
 struct proxy_betls_state {

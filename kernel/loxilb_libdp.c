@@ -43,6 +43,7 @@
 #include "../common/pdi.h"
 #include "../common/common_frame.h"
 #include "../common/sockproxy.h"
+#include "../common/sockproxy_mcp_mailbox.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX  4096
@@ -3425,8 +3426,8 @@ llb_nat_uses_proxy_only(const struct dp_nat_key *key,
          (key->l4proto == IPPROTO_TCP || key->l4proto == IPPROTO_SCTP) && key->v6 == 0;
 }
 
-int
-llb_add_map_elem(int tbl, void *k, void *v)
+static int
+llb_add_map_elem_with_mcp(int tbl, void *k, void *v, const struct sp_mcp_install_v1 *install)
 {
   int ret = -EINVAL;
   if (tbl < 0 || tbl >= LL_DP_MAX_MAP) {
@@ -3501,16 +3502,14 @@ llb_add_map_elem(int tbl, void *k, void *v)
       pv = calloc(1, sizeof(struct proxy_arg));
       if (!pv) {
         log_error("[Proxy] Failed to allocate proxy_arg");
-        ret = -1;
+        ret = -ENOMEM;
         goto out;
       }
       
       llb_conv_nat2proxy(k, v, &pk, pv);
-      // FIXME
-      ret = proxy_add_entry(&pk, pv);
+      ret = proxy_add_entry_mcp(&pk, pv, install);
       if (ret != 0) {
-        /* Nothing of the rule was installed and no context kept pv. The
-         * caller only learns that the add failed; the reason stays here. */
+        /* Nothing of the rule was installed and no context kept pv. */
         log_error("[Proxy] rule %u vip port %u not installed: %s (%d)",
                   nv->ca.cidx, ntohs(nk->dport),
                   ret == PROXY_ADD_ETLS ? "TLS context" : "listener", ret);
@@ -3555,7 +3554,10 @@ llb_add_map_elem(int tbl, void *k, void *v)
   }
 out:
   if (ret != 0) {
-    ret = -EFAULT;
+    /* Legacy map adds collapse failures. The versioned entry point passes
+     * through proxy errno values, with -1 still denoting a generic failure. */
+    if (!install || ret == -1)
+      ret = -EFAULT;
   } else {
     /* Need some post-processing for certain maps */
     if (tbl == LL_DP_NAT_MAP) {
@@ -3566,6 +3568,28 @@ ulock_out:
   XH_UNLOCK();
 
   return ret;
+}
+
+int
+llb_add_map_elem(int tbl, void *k, void *v)
+{
+  return llb_add_map_elem_with_mcp(tbl, k, v, NULL);
+}
+
+int32_t
+llb_add_proxy_mcp_v1(const struct dp_nat_key *key, const struct dp_proxy_tacts *action,
+                     const struct sp_mcp_install_v1 *install)
+{
+  if (!key || !action || action->mcp_stateless || action->sockmap_en)
+    return -EINVAL;
+  int rc = sp_mcp_install_check(install, action->ca.cidx);
+  if (rc)
+    return rc;
+  struct dp_nat_key native_key = *key;
+  struct dp_proxy_tacts native_action = *action;
+  if (!llb_nat_uses_proxy_only(&native_key, &native_action))
+    return -EINVAL;
+  return llb_add_map_elem_with_mcp(LL_DP_NAT_MAP, &native_key, &native_action, install);
 }
 
 static int

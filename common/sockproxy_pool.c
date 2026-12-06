@@ -17,6 +17,7 @@
 #include "sockproxy.h"
 #include "sockproxy_pool.h"
 #include "sockproxy_held_conn.h"
+#include "sockproxy_mcp_authz.h"
 
 typedef struct sp_pool_hdr {
   _Atomic uint32_t refs;
@@ -25,9 +26,15 @@ typedef struct sp_pool_hdr {
   uint64_t born_ms;
   proxy_epval_t *waiting_next;         /* the listener's pools_waiting list */
   sp_qsbr_work_t work;
+  _Atomic uint64_t mcp_binding;
 } __attribute__((aligned(64))) sp_pool_hdr_t;
 
 _Static_assert(sizeof(sp_pool_hdr_t) % 64 == 0, "the pool body keeps 64-byte alignment");
+_Static_assert(sizeof(sp_pool_hdr_t) == 64 && offsetof(sp_pool_hdr_t, mcp_binding) == 48,
+               "MCP pool binding layout");
+_Static_assert(sizeof(sp_pool_index_t) == 64 && offsetof(sp_pool_index_t, mcp_mode) == 12,
+               "MCP listener mode layout");
+_Static_assert(__atomic_always_lock_free(8, 0), "MCP bindings require lock-free uint64");
 
 static _Atomic uint64_t pools_live;
 static _Atomic uint64_t pools_freed;
@@ -66,6 +73,7 @@ sp_pool_alloc(void)
   memset(h, 0, sz);
   h->born_ms = pool_now_ms();
   atomic_init(&h->refs, 1);
+  atomic_init(&h->mcp_binding, 0);
   atomic_fetch_add_explicit(&pools_live, 1, memory_order_relaxed);
   return pool_body(h);
 }
@@ -211,6 +219,34 @@ sp_pool_is_unlinked(const proxy_epval_t *p)
   return atomic_load_explicit(&pool_hdr(p)->unlinked, memory_order_acquire);
 }
 
+void
+sp_pool_mcp_publish(proxy_epval_t *pool, uint32_t profile_id)
+{
+  _Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0), "MCP binding must be lock-free");
+  uint64_t binding = profile_id ? ((uint64_t)pool->_id << 32) | profile_id : 0;
+  atomic_store_explicit(&pool_hdr(pool)->mcp_binding, binding, memory_order_release);
+}
+
+int
+sp_pool_mcp_managed(const proxy_epval_t *pool)
+{
+  return atomic_load_explicit(&pool_hdr(pool)->mcp_binding, memory_order_acquire) != 0;
+}
+
+int
+sp_pool_mcp_capture(const proxy_map_ent_t *ent, const sp_pool_index_t *index,
+                    proxy_epval_t *pool, struct sp_mcp_rule_binding *binding)
+{
+  if (!index || index->mcp_mode != SP_MCP_MANAGED_2025 || !pool || !binding)
+    return 0;
+  uint64_t word = atomic_load_explicit(&pool_hdr(pool)->mcp_binding, memory_order_acquire);
+  uint32_t rule_id = (uint32_t)(word >> 32), profile_id = (uint32_t)word;
+  if (!rule_id || !profile_id || sp_pool_is_unlinked(pool) || sp_pool_index(ent) != index)
+    return 0;
+  *binding = (struct sp_mcp_rule_binding){rule_id, profile_id};
+  return 1;
+}
+
 int
 sp_pool_held_end_due(const proxy_fd_ent_t *c)
 {
@@ -294,6 +330,8 @@ sp_pool_index_publish(proxy_map_ent_t *ent)
         ix->n_wildcard++;
     }
     ix->first = ix->order[0];
+    ix->mcp_mode = sp_pool_mcp_managed(ix->first) ? SP_MCP_MANAGED_2025 :
+                   ix->first->mcp_stateless ? SP_MCP_STATELESS_2026 : SP_MCP_NONE;
   }
   old = atomic_exchange_explicit(&ent->val.pools, ix, memory_order_acq_rel);
   if (old)

@@ -41,6 +41,7 @@
 #include "notify.h"
 #include "sockproxy.h"
 #include "sockproxy_internal.h"
+#include "sockproxy_mcp_mailbox.h"
 #include "sockproxy_metrics.h"
 #include "sockproxy_cache.h"
 #include "sockproxy_conn.h"
@@ -739,6 +740,30 @@ proxy_num_workers(void)
   return n;
 }
 
+static struct sp_managed_owner mcp_owners[PROXY_MAX_THREADS];
+static _Thread_local struct sp_managed_owner *current_mcp_owner;
+
+struct sp_managed_owner *
+sp_mcp_worker_owner(void)
+{
+  int worker = notify_worker_id();
+  if (worker < 0 || worker >= proxy_num_workers())
+    return NULL;
+  if (!current_mcp_owner) {
+    current_mcp_owner = &mcp_owners[worker];
+    current_mcp_owner->wake_fd = notify_current_wake_fd(proxy_struct->ns);
+  }
+  return current_mcp_owner;
+}
+
+static void
+proxy_worker_tick(int thread)
+{
+  proxy_qos_tick(thread);
+  if (current_mcp_owner)
+    sp_mcp_reap(current_mcp_owner);
+}
+
 int
 proxy_main(sockmap_cb_t sockmap_cb, peer_map_cb_t peer_map_cb,
            verdict_map_cb_t verdict_map_cb, int ktls_enabled)
@@ -776,7 +801,7 @@ proxy_main(sockmap_cb_t sockmap_cb, peer_map_cb_t peer_map_cb,
   cbs.resume = pd_resume_parked;
   /* Tier-1 shaper refill/wake sweep. Runs from every worker's poll loop and
    * rate-limits itself; with no shaper configured it is one atomic load. */
-  cbs.tick = proxy_qos_tick;
+  cbs.tick = proxy_worker_tick;
 
   /* Pools are counted and freed after a grace period (sockproxy_pool.h);
    * a capacity permit is one of a pool's holders. */

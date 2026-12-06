@@ -27,6 +27,7 @@
 #include "log.h"
 #include "sockproxy_internal.h" /* includes sockproxy.h    */
 #include "sockproxy_routing.h"
+#include "sockproxy_mcp_authz.h"
 
 // ============================================================================
 // P6: Host + Path Prefix Routing Helpers
@@ -262,6 +263,24 @@ find_endpoint_wildcard(const sp_pool_index_t *ix, const char *host,
       return ep;
   }
   return NULL;
+}
+
+proxy_epval_t *
+sp_pool_mcp_select(const proxy_map_ent_t *ent, const char *host, const char *path,
+                   struct sp_mcp_rule_binding *binding)
+{
+  const sp_pool_index_t *index = sp_pool_index(ent);
+  char key[sizeof(((proxy_epval_t *)0)->ephash_key)];
+  if (!index || index->mcp_mode != SP_MCP_MANAGED_2025 || !host || !*host ||
+      strchr(host, '*') || strchr(host, '|') || !path || *path != '/' ||
+      strlen(host) + strlen(path) + 2 > sizeof(key))
+    return NULL;
+  build_ephash_key(key, sizeof(key), host, path, NULL);
+  proxy_epval_t *pool = sp_pool_index_find(index, key);
+  if (!sp_pool_mcp_capture(ent, index, pool, binding))
+    return NULL;
+  sp_pool_get(pool);
+  return pool;
 }
 
 proxy_epval_t*
