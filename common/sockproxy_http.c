@@ -15536,6 +15536,15 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if (creq_block_clock_restart(&pfe->creq_blk, route_gate,
                                      sp_hdr_armed(&pfe->l7_hdr)))
           proxy_hdr_arm(pfe, time(NULL), -1);
+        /* A completed request held behind that head waits at most twice
+         * the header deadline, however often a new head begins. */
+        pfe->creq_held_since = creq_block_held_since(&pfe->creq_blk, route_gate,
+                                                     pfe->creq_held_since, time(NULL));
+        if (creq_block_held_expired(pfe->creq_held_since, time(NULL),
+              (proxy_hdr_deadline_ms((proxy_map_ent_t *)pfe->head) + 999) / 1000)) {
+          shutdown(pfe->fd, SHUT_RDWR);
+          return -1;
+        }
 
         // Reset flags before parsing
         if (pfe->parsed_off == 0)

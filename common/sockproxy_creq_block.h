@@ -46,6 +46,7 @@ typedef struct creq_block {
   uint8_t in_head;    /* a request's first byte has been framed and its head's end has not */
   uint8_t refused;    /* the framer refused the read last framed */
   uint8_t buf_start;  /* the buffer's first byte began between two requests */
+  uint8_t rd_done;    /* requests ended in this read */
 } creq_block_t;
 
 /* What the parse phase does with the buffer after a read was framed. */
@@ -67,6 +68,7 @@ creq_block_reset(creq_block_t *b)
   b->in_head = 0;
   b->refused = 0;
   b->buf_start = 0;
+  b->rd_done = 0;
 }
 
 static inline void
@@ -75,6 +77,7 @@ creq_block_read_begin(creq_block_t *b)
   b->at_start = !b->open;
   b->rd_hdrs = 0;
   b->rd_msgs = 0;
+  b->rd_done = 0;
   b->hdr_block = 0;
   b->refused = 0;
 }
@@ -104,6 +107,8 @@ creq_block_msg_done(creq_block_t *b)
 {
   b->open = 0;
   b->in_head = 0;
+  if (b->rd_done < UINT8_MAX)
+    b->rd_done++;
 }
 
 static inline void
@@ -171,6 +176,24 @@ static inline int
 creq_block_clock_restart(const creq_block_t *b, int gate, int armed)
 {
   return gate == CREQ_ROUTE_WAIT && b->in_head && (!armed || b->rd_msgs > 0);
+}
+
+/* A request the framer has completed waits undispatched while the gate waits
+ * on the head behind it. creq_block_held_since(): after the gate, the time it
+ * has waited from (0: nothing waits); creq_block_held_expired(): it has waited
+ * longer than twice the header deadline (whole seconds, as the clock). */
+static inline int64_t
+creq_block_held_since(const creq_block_t *b, int gate, int64_t since, int64_t now)
+{
+  if (gate != CREQ_ROUTE_WAIT)
+    return 0;
+  return since ? since : (b->rd_done ? now : 0);
+}
+
+static inline int
+creq_block_held_expired(int64_t since, int64_t now, int64_t deadline_s)
+{
+  return since && deadline_s > 0 && now - since > 2 * deadline_s;
 }
 
 #endif /* __SOCKPROXY_CREQ_BLOCK_H__ */

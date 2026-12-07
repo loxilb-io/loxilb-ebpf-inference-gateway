@@ -1247,6 +1247,7 @@ struct proxy_fd_ent {
    * when a read is not relayed (held_end under this entry's lock). Read by
    * the relay's writes under that lock and by the 1 Hz pass. */
   uint32_t creq_fwd_at_read;         // requests framed before the read being framed
+  int64_t creq_held_since;          // a completed request waits behind a head since (0: none)
   uint32_t held_end_upto;            // answers to deliver before the connection ends
   _Atomic uint8_t held_end;          // the connection ends once they are out
   _Atomic uint8_t h1_upgrade_asked;  // an upgrade request was framed: never ended as idle

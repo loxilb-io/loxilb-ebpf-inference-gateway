@@ -442,6 +442,44 @@ test_hdr_clock(void)
   clk_read(&c, &k, "Host: a\r\n", 2);
   CHECK(k.start == 0, "a head over three reads keeps the start of its first byte");
   CHECK(clk_read(&c, &k, "X-A: b\r\n", 4) == -1, "and is refused once it is older than the deadline");
+
+  /* A request the framer completed, held because the read that ended it
+   * began the next head, waits at most twice the deadline (3 s here). The
+   * clock reads 100 + t; 0 means nothing is held. */
+  long held = 0;
+  conn_init(&c);
+  creq_block_t *b = &c.blk;
+  feed_str(&c, "GET /1 HTT");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  CHECK(held == 0, "rwait: a head still arriving holds nothing");
+  int closed_at = -1;
+  for (long t = 2; t <= 20 && closed_at < 0; t += 2) {
+    char rd[64];
+    snprintf(rd, sizeof(rd), "P/1.1\r\nHost: a\r\n\r\nGET /%ld HTT", t);
+    feed(&c, rd, strlen(rd));
+    held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100 + t);
+    if (creq_block_held_expired(held, 100 + t, 3))
+      closed_at = (int)t;
+  }
+  CHECK(held == 102, "rwait: the first request completed at 2 s is held from then");
+  CHECK(closed_at == 10, "rwait: closed at the first read past twice the deadline (got %d)", closed_at);
+  conn_init(&c); b = &c.blk; held = 0;
+  feed_str(&c, "GET /a HTTP/1.1\r\nHo");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  feed_str(&c, "st: a\r\n\r\nGET /b HTTP/1.1\r\nHo");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 102);
+  CHECK(held == 102 && !creq_block_held_expired(held, 102, 3), "row a: A held from 2 s");
+  feed_str(&c, "st: a\r\n\r\n");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 103);
+  CHECK(held == 0, "row a: B complete, the gate parses: nothing held");
+  conn_init(&c); b = &c.blk; held = 0;
+  feed_str(&c, "POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  feed_str(&c, "cdGET /b HTTP/1.1\r\nHo");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  CHECK(held == 100 && b->rd_done == 1, "row b: request 1 ended in the read that began B: held from 0 s");
+  CHECK(!creq_block_held_expired(held, 104, 3), "row b: B complete 4 s later is inside twice the deadline");
+  CHECK(creq_block_held_expired(held, 107, 3), "row b: past twice the deadline it would close");
 }
 
 int
