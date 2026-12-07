@@ -121,6 +121,42 @@ test_l7_every_request(void)
   expect_multi("a read that is the rest of one request", 0, 0, 0);
   expect_multi("two requests in one read", 2, 1, 1);
   expect_multi("the end of one request and the start of the next", 1, 0, 1);
+
+  /* A later request on a listener with an L7 policy: its body streams rather
+   * than being refused or closed for its size. */
+  struct { const char *name; int reparse, policy, ai_gw, mcp, want; } bs[] = {
+    { "a later request, policy listener: streams", 1, 1, 0, 0, 1 },
+    { "the first request: as before", 0, 1, 0, 0, 0 },
+    { "no policy: as before", 1, 0, 0, 0, 0 },
+    { "an AI-gateway listener: as before", 1, 1, 1, 0, 0 },
+    { "an MCP listener: as before", 1, 1, 0, 1, 0 },
+  };
+  for (size_t i = 0; i < sizeof(bs) / sizeof(bs[0]); i++) {
+    int got = ka_l7_body_streams(bs[i].reparse, bs[i].policy, bs[i].ai_gw, bs[i].mcp);
+    if (got != bs[i].want) {
+      printf("FAIL %s: expected %d\n", bs[i].name, bs[i].want);
+      failures++;
+    } else {
+      printf("ok   %s\n", bs[i].name);
+    }
+  }
+
+  /* Such a body, chunked, that cannot end in the buffer. */
+  struct { const char *name; int full, capped, scanning, want; } cs[] = {
+    { "the buffer is full: streams", 1, 0, 0, 1 },
+    { "reads capped at the routing prefix, nothing scanned: streams", 0, 1, 0, 1 },
+    { "reads capped, the model scan still running: waits for it", 0, 1, 1, 0 },
+    { "room left, reads not capped: buffered as before", 0, 0, 0, 0 },
+  };
+  for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+    int got = ka_l7_chunked_cannot_end(cs[i].full, cs[i].capped, cs[i].scanning);
+    if (got != cs[i].want) {
+      printf("FAIL %s: expected %d\n", cs[i].name, cs[i].want);
+      failures++;
+    } else {
+      printf("ok   %s\n", cs[i].name);
+    }
+  }
 }
 
 int

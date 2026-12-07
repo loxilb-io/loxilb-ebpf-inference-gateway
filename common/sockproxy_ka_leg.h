@@ -171,4 +171,27 @@ ka_read_multi(int rd_msgs, int at_start)
   return rd_msgs > 1 || (rd_msgs == 1 && !at_start);
 }
 
+/*
+ * A later request on a listener with an L7 policy, neither an AI-gateway nor
+ * an MCP listener: the policy decided it from its head, and no later decision
+ * reads its body. A body the gateway would refuse at the model limit or close
+ * at the buffer for its size streams to the chosen backend instead.
+ */
+static inline int
+ka_l7_body_streams(int reparse, int policy_on, int ai_gw, int mcp)
+{
+  return reparse && policy_on && !ai_gw && !mcp;
+}
+
+/*
+ * Such a body, chunked, cannot end in the buffer when the buffer is full, or
+ * when its reads are capped at the routing prefix and no scan is left to find
+ * a model in it (a JSON array or scalar).
+ */
+static inline int
+ka_l7_chunked_cannot_end(int buf_full, int prefix_capped, int scanning)
+{
+  return buf_full || (prefix_capped && !scanning);
+}
+
 #endif /* __SOCKPROXY_KA_LEG_H__ */

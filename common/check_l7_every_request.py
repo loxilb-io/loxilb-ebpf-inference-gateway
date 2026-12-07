@@ -79,6 +79,20 @@ def check(src):
         if not 0 <= latch < keep < shut:
             errs.append('sp_l7_end_owed must latch the refusal before the hold and end '
                         'the connection when no hold applies')
+    lim = h.find('if (route_body_at_limit) {')
+    if lim < 0 or 'l7_streams' not in h[h.rfind('model_rc', 0, lim) - 400:lim]:
+        errs.append('a later request on a policy listener is refused at the model limit '
+                    'instead of streaming')
+    setup = h.find('if ((pfe->http_hok && pfe->http_body_complete && pfe->is_streamable) ||')
+    fill = h.rfind('l7_streams && pfe->json_guard_chunked', 0, setup)
+    if setup < 0 or fill < 0 or 'SP_SOCK_MSG_LEN * 95 / 100' not in h[fill:setup]:
+        errs.append('a later chunked body on a policy listener is closed at the buffer '
+                    'instead of streaming')
+    if setup < 0 or fill < 0 or 'pfe->json_stream_route_pending, pfe->json_guard_active' not in h[fill:setup]:
+        errs.append('a later chunked body on a policy listener whose reads are capped '
+                    'at the routing prefix is closed instead of streaming')
+    if 'ka_l7_body_streams(pfe->ka_reparse' not in h:
+        errs.append('the body decision does not ask ka_l7_body_streams')
     return errs
 
 
@@ -93,6 +107,9 @@ MUTATIONS = {
     'owed policy end, no hold: left open': ('  shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */\n  return -1;\n}', '  return -1;\n}'),
     'queued answer bytes not counted as owed': (' ||\n         sp_client_tx_queued(pfe);', ';'),
     'the decided request counted while it is still arriving': ('pfe->creq_blk.open ? 0 : 1', '1'),
+    'refused at the model limit': ('l7_streams && route_body_at_limit', '0 && route_body_at_limit'),
+    'closed at the buffer': ('if (l7_streams && pfe->json_guard_chunked', 'if (0 && pfe->json_guard_chunked'),
+    'closed at the routing prefix': ('pfe->json_stream_route_pending, pfe->json_guard_active)', '0, pfe->json_guard_active)'),
     'multi refusal answered elsewhere': ('          if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)', '          if (0)'),
 }
 

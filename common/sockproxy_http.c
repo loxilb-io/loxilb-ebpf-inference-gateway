@@ -15848,6 +15848,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           //                application/octet-stream, image/*, video/*, application/pdf, etc.
           // 
           int needs_body_inspection = sp_mcp_enabled(pfe) || pfe->http_body_media;
+          proxy_epval_t *ins_pool0 = sp_pool_first((proxy_map_ent_t *)pfe->head);
+          int l7_streams = ka_l7_body_streams(pfe->ka_reparse,
+              pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head),
+              ins_pool0 && ins_pool0->ai_gw_mode, sp_mcp_enabled(pfe));
 
           // a JSON body larger than SP_JSON_INSPECT_MAX can NEVER finish
           // buffering — rcvbuf is SP_SOCK_MSG_LEN and the partial-request path
@@ -15917,7 +15921,9 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                                                body_model, sizeof(body_model)) : 1;
               }
 
-              if (model_rc != 0) {
+              /* A later request on a policy listener streams without a model. */
+              int no_model = model_rc != 0 && l7_streams && route_body_at_limit;
+              if (model_rc != 0 && !no_model) {
                 if (proxy_send_local_100_continue(pfe) != 0)
                   return -1;
                 if (route_body_at_limit) {
@@ -15929,9 +15935,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 continue;
               }
 
-              sp_store_authoritative_body_model(
-                  pfe->prefix_key.model, sizeof(pfe->prefix_key.model),
-                  pfe->x_model_header, body_model);
+              if (!no_model)
+                sp_store_authoritative_body_model(
+                    pfe->prefix_key.model, sizeof(pfe->prefix_key.model),
+                    pfe->x_model_header, body_model);
               log_debug("[JSON_STREAM_MODEL] fd=%d model='%s' resolved from %zu "
                        "buffered body bytes", fd, pfe->prefix_key.model,
                        route_body_len);
@@ -15950,6 +15957,17 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
 
             // Fall through to backend setup code below
             // Remaining body will be streamed via proxy_multiplexor in burst loop
+          }
+
+          /* A later chunked body on a policy listener that cannot end in
+           * the buffer streams from here, as one that streams from its head. */
+          if (l7_streams && pfe->json_guard_chunked && pfe->http_hdrs_done &&
+              !pfe->http_pok &&
+              ka_l7_chunked_cannot_end(pfe->rcv_off >= (SP_SOCK_MSG_LEN * 95 / 100),
+                  pfe->json_stream_route_pending, pfe->json_guard_active)) {
+            pfe->http_body_complete = 1;
+            pfe->is_streamable = 1;
+            chunked_stream = 1;
           }
 
           // Backend setup conditions:
