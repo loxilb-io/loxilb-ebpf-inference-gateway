@@ -769,6 +769,41 @@ l7_route_dispatch(struct proxy_fd_ent *pfe, proxy_map_ent_t *ent,
   return L7_DISPATCH_TERMINATED;
 }
 
+/*
+ * l7_route_verdict — the decision l7_route_dispatch would act on, taken
+ * without acting: nothing is written and no pool is resolved (l7_route_pool
+ * advances the route's cursor). For a request framed on a kept leg, which
+ * has to learn whether it may ride that leg before anything answers it.
+ * L7_DISPATCH_FALLTHROUGH (no policy), L7_DISPATCH_FORWARD (with *fwd_refs
+ * set when the route names members of the pool) or L7_DISPATCH_TERMINATED
+ * (REJECT, REDIRECT, no route matched or an unknown action).
+ */
+int
+l7_route_verdict(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent, int *fwd_refs)
+{
+  l7_decision_t d;
+  int rc;
+
+  if (fwd_refs)
+    *fwd_refs = 0;
+  PROXY_RDLOCK();
+  if (!ent || !ent->has_l7_policy) {
+    PROXY_UNLOCK();
+    return L7_DISPATCH_FALLTHROUGH;
+  }
+  memset(&d, 0, sizeof(d));
+  if (l7_policy_evaluate(pfe, (const l7_route_t *)ent->l7_routes,
+                         ent->n_l7_routes, &d) == 0 && d.kind == L7A_FORWARD) {
+    if (fwd_refs)
+      *fwd_refs = d.u.fwd.n_refs > 0;
+    rc = L7_DISPATCH_FORWARD;
+  } else {
+    rc = L7_DISPATCH_TERMINATED;
+  }
+  PROXY_UNLOCK();
+  return rc;
+}
+
 /* -------------------------------------------------------------------------
  * (CONTEXT) — request header insertion applier.
  *
@@ -925,8 +960,10 @@ l7_apply_req_filters(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
    * byte-for-byte what every listener did before trusted ranges existed.
    *
    * Told which ranges our own upstreams occupy, it EXTENDS the chain with the
-   * peer instead, exactly as each hop in a chain extends it, so the backend
-   * and any hop beyond us still see what the upstream recorded. A chain that
+   * peer when the peer is one of them, exactly as each hop in a chain extends
+   * it, so the backend and any hop beyond us still see what the upstream
+   * recorded. A peer outside every range wrote the chain itself: it is
+   * replaced, as at the edge. A chain that
    * will not fit is dropped back to the peer rather than forwarded cut, since
    * a cut chain would move which hop is right-most for the next reader.
    *
@@ -938,6 +975,7 @@ l7_apply_req_filters(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
   if (xff_ip && l7_hdr_value_valid(xff_ip)) {
     char chain[L7_HDR_VALUE_MAX];
     uint8_t n_trusted;
+    int extends;
 
     /* The trusted ranges ride the policy: an attach rewrites them and a
      * detach clears them under the write lock, so they are read under the
@@ -945,10 +983,11 @@ l7_apply_req_filters(struct proxy_fd_ent *pfe, struct proxy_map_ent *ent,
     PROXY_RDLOCK();
     l7_derive_origin(scope, ent, xff_ip);
     n_trusted = ent->l7_n_trusted_ranges;
+    extends = l7_chain_extends(ent->l7_trusted_ranges, n_trusted, xff_ip);
     PROXY_UNLOCK();
 
     pfe->l7_xff_ntrusted = n_trusted;
-    if (n_trusted > 0 &&
+    if (extends &&
         l7_chain_append_peer(scope ? scope->hops : NULL, xff_ip,
                              chain, sizeof(chain)) > 0 &&
         l7_hdr_value_valid(chain)) {

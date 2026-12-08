@@ -368,7 +368,7 @@ static int handle_resp_body(llhttp_t *parser, const char *at, size_t length);
 static int handle_resp_message_complete(llhttp_t *parser);
 static void proxy_sse_activate(proxy_fd_ent_t *pfe);
 static void cresp_feed(proxy_fd_ent_t *client, const void *msg, size_t len);
-static void creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len);
+static enum llhttp_errno creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len);
 static void cresp_note_backend_eof(proxy_fd_ent_t *client);
 static int sp_answer_ended_by_eof(proxy_fd_ent_t *client);
 static int pd_decode_eof_keeps_client(proxy_fd_ent_t *leg,
@@ -10406,6 +10406,7 @@ handle_on_message_begin(llhttp_t* parser)
     pfe->http_content_type_field = 0;
     pfe->http_body_media = 0;
     pfe->http_content_type_count = 0;
+    pfe->host_lines = pfe->host_val = 0;
     pfe->http_corr_field = 0;
     pfe->json_guard_active = pfe->json_guard_streaming = 0;
     pfe->json_guard_chunked = pfe->json_guard_tail_len = 0;
@@ -10730,12 +10731,18 @@ sp_fc_route_eligible(void *ctx, int ep)
 /* Whether a refusal may leave this connection open for its next request:
  * only when the whole request body sits in the buffer (the parser saw the
  * message complete and nothing was streamed), so no unread bytes are left
- * that the next parse would take for a new request. */
+ * that the next parse would take for a new request. And only when no
+ * request is in the buffer past the refused one, begun (the framer is in
+ * it) or whole (the routing parser began it after the refused one ended):
+ * the kept reset empties the buffer, which would drop that request
+ * unanswered and let the next answer be read as its own. Answers still owed
+ * to earlier requests do not matter here. */
 static int
 sp_h1_refusal_keeps_connection(const proxy_fd_ent_t *pfe)
 {
   return pfe->odir == 0 && !pfe->h2_session && pfe->http_body_complete &&
-         !pfe->is_streamable && !pfe->reap_resp;
+         !pfe->is_streamable && !pfe->reap_resp &&
+         !pfe->creq_blk.open && !pfe->http_pipelined;
 }
 
 /* Per-request state after a refusal that keeps the connection: what the
@@ -10778,7 +10785,7 @@ sp_h1_kept_request_reset(proxy_fd_ent_t *pfe)
   /* The slot carries the next request: the EPP stream of the previous one
    * must be over (reported) by now; if not, the abort goes out here. */
   epp_request_end(pfe);
-  llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+  llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
 }
 
 /* Park this connection until a unit frees: reads paused, HUP-only interest
@@ -11695,6 +11702,10 @@ sp_h1_json_refuse(proxy_fd_ent_t *pfe, const char *code)
   {
     const char *msg = strcmp(code, "invalid_model_field") == 0 ?
       "model must be a JSON string of at most 127 bytes" :
+      strcmp(code, "header_name_too_long") == 0 ?
+      "a header name is longer than the gateway reads" :
+      strcmp(code, "duplicate_host") == 0 || strcmp(code, "empty_host") == 0 ?
+      "a request carries one Host header, with a value" :
       "ambiguous or invalid JSON request";
 
     if (pfe->json_guard_streaming) {
@@ -11839,6 +11850,29 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
   return 0;
 }
 
+static int sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before);
+static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
+
+/* A request head the gateway does not read as sent (a header name longer
+ * than it keeps, a second or an empty Host): refused 400 before any byte of
+ * it is relayed, and the connection closed. With an earlier request's answer
+ * still owed, or its bytes still queued for the client, a status written now
+ * would land inside that answer: nothing is written, and the connection ends
+ * as it does when a policy answers a request then (sp_l7_end_owed). */
+static int
+sp_h1_head_refuse(proxy_fd_ent_t *pfe, const char *code)
+{
+  uint32_t before;
+
+  if (sp_answer_owed_before(pfe, &before)) {
+    log_debug("[H1_HEAD_REFUSE] fd=%d %s while an answer is owed: nothing written, "
+              "the connection ends", pfe->fd, code);
+    (void)sp_l7_end_owed(pfe, before);
+    return -1;
+  }
+  return sp_mcp_enabled(pfe) ? sp_mcp_h1_refuse(pfe, 400) : sp_h1_json_refuse(pfe, code);
+}
+
 static int
 handle_on_headers_complete(llhttp_t* parser)
 {
@@ -11860,6 +11894,8 @@ handle_on_headers_complete(llhttp_t* parser)
                               parser->content_length : 0;
   }
   pfe->http_hdrs_done = 1;
+  if (pfe->odir == 0 && pfe->host_lines == 1 && !pfe->host_val)
+    return sp_h1_head_refuse(pfe, "empty_host");
   if (pfe->odir == 0 && pfe->http_content_type_count > 1 && !sp_mcp_enabled(pfe))
     return sp_h1_json_refuse(pfe, "duplicate_content_type");
   pfe->json_guard_chunked = (parser->flags & F_CHUNKED) != 0;
@@ -12660,19 +12696,26 @@ creq_parser_init(proxy_fd_ent_t *pfe)
  *
  * It also leaves, in creq_blk.hdr_block, where this read stands in its
  * request (sockproxy_creq_block.h). The relay path asks that before it
- * treats a read as a header block; a blank line in a body is not one. */
-static void
+ * treats a read as a header block; a blank line in a body is not one. The
+ * parse phase asks creq_block_route_gate() before the routing parser runs.
+ *
+ * test_h1_route_gate.c copies this function's framer lines (begin, execute,
+ * on an error re-init and read_end(0), else read_end(1), and the buffer-start
+ * latch): a change here is a change there. */
+static enum llhttp_errno
 creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
 {
   enum llhttp_errno rerr;
 
   if (!client || len == 0) {
-    return;
+    return HPE_OK;
   }
   if (!client->creq_parser_inited) {
     creq_parser_init(client);
   }
   creq_block_read_begin(&client->creq_blk);
+  if (client->rcv_off == 0)
+    creq_block_buf_start(&client->creq_blk);
   /* Before this read's requests are counted: what a connection whose pool
    * is gone still owes answers for (sockproxy_held_conn.h). */
   client->creq_fwd_at_read = atomic_load_explicit(&client->cresp_forwarded, memory_order_relaxed);
@@ -12681,7 +12724,7 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
      * the other protocol's, and no read is a header block any more. */
     atomic_store_explicit(&client->creq_framing_lost, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 0);
-    return;
+    return HPE_PAUSED_UPGRADE;
   }
   rerr = llhttp_execute(&client->creq_parser, (const char *)msg, len);
   if (rerr == HPE_PAUSED_UPGRADE) {
@@ -12690,17 +12733,18 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
      * the answer. */
     atomic_store_explicit(&client->h1_upgrade_asked, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 1);
-    return;
+    return rerr;
   }
   if (rerr != HPE_OK && rerr != HPE_PAUSED) {
-    log_debug("[CREQ_FRAMING] fd=%d llhttp err=%d (%s) — relay unaffected, framer reset",
+    log_debug("[CREQ_FRAMING] fd=%d llhttp err=%d (%s) — framer reset",
               client->fd, rerr, llhttp_errno_name(rerr));
     creq_parser_init(client);
     atomic_store_explicit(&client->creq_framing_lost, 1, memory_order_relaxed);
     creq_block_read_end(&client->creq_blk, 0);
-    return;
+    return rerr;
   }
   creq_block_read_end(&client->creq_blk, 1);
+  return rerr;
 }
 
 /* A response that answers the request. 101 ends HTTP on the connection, so it
@@ -13188,11 +13232,18 @@ handle_header_name(llhttp_t *parser, const char *at, size_t length)
   if (pfe->odir == 0 && !pfe->http_hdrs_done)
     sp_h1_header_span(pfe, at, length);
 
+  /* Each value is credited to the name before it (last_header_name). A
+   * name the gateway cannot keep would leave the previous one there. */
+  if (pfe->odir == 0 && length >= sizeof(pfe->last_header_name))
+    return sp_h1_head_refuse(pfe, "header_name_too_long");
   if (length >= sizeof(str)-1) {
     return 0;
   }
   strncpy(str, at, length);
   str[length] = '\0';
+  if (pfe->odir == 0 && length == 4 && !strcasecmp(str, "Host") &&
+      ++pfe->host_lines > 1)
+    return sp_h1_head_refuse(pfe, "duplicate_host");
 
 #ifdef HAVE_PROXY_EXTRA_DEBUG
   // Debug log for header name parsing
@@ -13263,7 +13314,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   /* X-Request-Id is the request's correlation key: stored in vllm_request_id
    * for the audit trail, the echo on a gateway-written answer and P/D
    * propagation. */
-  if (!strncasecmp("X-Request-Id", pfe->last_header_name, 12)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Request-Id")) {
     size_t copy_len = length < sizeof(pfe->vllm_request_id) - 1
                     ? length : sizeof(pfe->vllm_request_id) - 1;
     memcpy(pfe->vllm_request_id, at, copy_len);
@@ -13283,7 +13334,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
     // ROUTE 1: Cookie-specific extraction (cookie:NAME)
     if (strncmp(pfe->session_header_name, "cookie:", 7) == 0) {
       // Only process Cookie header
-      if (!strncasecmp("Cookie", pfe->last_header_name, 6)) {
+      if (!strcasecmp(pfe->last_header_name, "Cookie")) {
         const char *cookie_name = pfe->session_header_name + 7;  // Skip "cookie:"
 
         // Build full Cookie header string for parsing
@@ -13336,7 +13387,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
                pfe->fd, pfe->last_header_name);
 #endif
       // Only process Authorization header
-      if (!strncasecmp("Authorization", pfe->last_header_name, 13)) {
+      if (!strcasecmp(pfe->last_header_name, "Authorization")) {
 #ifdef HAVE_PROXY_EXTRA_DEBUG
         log_debug("[BASICAUTH_MATCH] fd=%d: Authorization header matched, value length=%zu",
                  pfe->fd, length);
@@ -13409,7 +13460,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
 
   // Criterion A: Extract X-Model header for model-based endpoint pool selection
   // Priority: X-Model header (fast path) > JSON body "model" field > "" (wildcard)
-  if (!strncasecmp("X-Model", pfe->last_header_name, 7)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Model")) {
     if (length > 0 && length < sizeof(pfe->x_model_header)) {
       strncpy(pfe->x_model_header, at, length);
       pfe->x_model_header[length] = '\0';
@@ -13431,7 +13482,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
     sp_ttl_hint_val(&pfe->ttl_hint, at, length);
 
   // AI Gateway: Extract X-Api-Key header for data-plane enforcement
-  if (!strncasecmp("X-Api-Key", pfe->last_header_name, 9)) {
+  if (!strcasecmp(pfe->last_header_name, "X-Api-Key")) {
     if (length > 0 && length < sizeof(pfe->x_api_key_raw)) {
       strncpy(pfe->x_api_key_raw, at, length);
       pfe->x_api_key_raw[length] = '\0';
@@ -13452,7 +13503,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   // above. A value over the 4 KB cap is NOT stored truncated: a truncated
   // JWT would fail verification anyway, but as an indistinguishable
   // bad_signature — the oversize flag keeps the 401 reason honest.
-  if (!strncasecmp("Authorization", pfe->last_header_name, 13)) {
+  if (!strcasecmp(pfe->last_header_name, "Authorization")) {
     if (!pfe->bearer_capturing) {
       pfe->bearer_capturing = 1;
       pfe->bearer_len = 0;
@@ -13474,7 +13525,9 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
 
   // FIXED: Properly match Host header using last_header_name instead of flawed http_hok/http_hvok logic
   // This prevents capturing wrong header values (e.g., User-Agent) as the hostname
-  if (!strncasecmp("Host", pfe->last_header_name, 4)) {
+  if (!strcasecmp(pfe->last_header_name, "Host")) {
+    if (pfe->odir == 0 && length > 0)
+      pfe->host_val = 1;
     if (length < sizeof(pfe->host_url)) {
       strncpy(pfe->host_url, at, length);
       pfe->host_url[length] = '\0';
@@ -13486,7 +13539,7 @@ handle_header_val(llhttp_t *parser, const char *at, size_t length)
   // Parse W3C Trace Context traceparent header (: Protocol Analyzer)
   // Format: 00-<trace_id>-<parent_id>-<flags>
   // Example: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
-  if (!strncasecmp("traceparent", pfe->last_header_name, 11)) {
+  if (!strcasecmp(pfe->last_header_name, "traceparent")) {
     if (is_tracing_enabled()) {
       char header_buf[128];
       if (length < sizeof(header_buf) - 1) {
@@ -13934,7 +13987,7 @@ handle_new_connection(int fd, proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
   npfe1->settings.on_header_value_complete = sp_h1_header_value_complete;
   npfe1->settings.on_url = handle_url;
   npfe1->settings.uarg = npfe1;
-  llhttp_init(&npfe1->parser, HTTP_BOTH, &npfe1->settings);
+  llhttp_init(&npfe1->parser, HTTP_REQUEST, &npfe1->settings);
   
 #ifdef HAVE_PROXY_EXTRA_DEBUG
   log_debug("[HTTP_PARSER_INIT] fd=%d: Parser initialized, ready for HTTP data", new_sd);
@@ -14508,7 +14561,7 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
     }
 
     if (!pfe->json_guard_streaming)
-      llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+      llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
 
     /* The backend now owns this request, so until its response is framed the
      * client is owed an answer. A half-close arriving in that window must not
@@ -14856,6 +14909,132 @@ proxy_backend_connect_event(int fd, proxy_fd_ent_t *pfe, int type)
   }
   return 0;
 }
+/* Bytes of an earlier answer still queued for the client in the gateway (its
+ * transmit cache, or a drain in progress): a status line written now would
+ * overtake them and the close would cut them, so an answer is still owed. */
+static int
+sp_client_tx_queued(proxy_fd_ent_t *pfe)
+{
+  int q;
+
+  PROXY_ENT_LOCK(pfe);
+  q = pfe->cache_head != NULL || pfe->cache_draining;
+  PROXY_ENT_UNLOCK(pfe);
+  return q;
+}
+
+/* Whether an answer to an earlier request is still owed when the request
+ * being decided is answered here: more requests framed before it than
+ * answers completed, or bytes of an earlier answer still queued for the
+ * client. The framer counts a request at its message end, so the one being
+ * decided is among the framed only once the framer has seen it end; while its
+ * body is still arriving it is not. *before is the count framed before it. */
+static int
+sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before)
+{
+  uint32_t fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+  uint32_t self = pfe->creq_blk.open ? 0 : 1;
+
+  /* No path is known in which nothing was framed and the framer stands
+   * between two requests; the count is 0 there, never a wrap. */
+  *before = fwd >= self ? fwd - self : 0;
+  return *before > atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) ||
+         sp_client_tx_queued(pfe);
+}
+
+/* A request decided while an earlier request's answer is still owed ends the
+ * connection without writing into that answer: the request (and whatever of
+ * it is buffered) is dropped, the requests framed past `fwd` were never
+ * forwarded, and nothing more is read from the client (ai_gw_denied): the
+ * connection is held until the owed answer is out where the hold applies,
+ * and closed at once elsewhere, cutting that answer. Returns 1
+ * when the connection is kept for that answer, -1 when it is torn down. */
+static int
+sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
+{
+  atomic_store_explicit(&pfe->cresp_forwarded, fwd, memory_order_relaxed);
+  pfe->rcv_off = 0;
+  pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */
+  /* A head refused in its callbacks ends before headers-complete, which would
+   * have disarmed the header clock its begin armed. Nothing more is read, so
+   * no header deadline applies; a held connection is bounded by the hold. */
+  sp_hdr_disarm(&pfe->l7_hdr);
+  if (sp_client_eof_keep(pfe))
+    return 1;
+  shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */
+  return -1;
+}
+
+/* A client read the request framer refused (creq_framing_verdict), acted on
+ * before any byte of it is relayed. Returns -1 when the connection is torn
+ * down, 1 when it is kept for an answer it is still owed.
+ *
+ * CREQ_CLOSE: not HTTP, on a listener with an L7 policy - nothing to answer.
+ * CREQ_REFUSE: a request that cannot be framed. With an earlier request's
+ * answer still owed nothing is written into it: the read is dropped (the
+ * requests it framed were never forwarded, so the count goes back to where
+ * the read began) and nothing more is read from the client (ai_gw_denied):
+ * the connection is held until the owed answer is out where the hold applies,
+ * and closed at once elsewhere, cutting that answer. With
+ * nothing owed the client gets the 400 and the close. `fwd_before` is the
+ * count of requests framed before the read. */
+static int
+sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
+                     uint32_t fwd_before)
+{
+  /* The AI branch of the parse phase answers the same event with the same
+   * text (smuggle_400 there). */
+  static const char smuggle_400[] =
+    "HTTP/1.1 400 Bad Request\r\n"
+    "Content-Type: application/json\r\n"
+    "Connection: close\r\n"
+    "\r\n"
+    "{\"error\":\"bad_request\",\"message\":\"unparseable or "
+    "ambiguously framed request refused before admission\"}\r\n";
+
+  if (verdict == CREQ_CLOSE) {
+    log_debug("[CREQ_REFUSE] fd=%d not HTTP on a listener with an L7 policy "
+              "(llhttp err=%d): closed", pfe->fd, err);
+    shutdown(pfe->fd, SHUT_RDWR);
+    return -1;
+  }
+  if (fwd_before >
+      atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) ||
+      sp_client_tx_queued(pfe)) {
+    atomic_store_explicit(&pfe->cresp_forwarded, fwd_before,
+                          memory_order_relaxed);
+    log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d) "
+              "while an answer is owed: nothing written, nothing more read",
+              pfe->fd, err);
+    /* The read is dropped: bytes of a head begun in an earlier read would be
+     * a residue the hold refuses, and its header clock would cut the held
+     * answer at the deadline. */
+    pfe->rcv_off = 0;
+    sp_hdr_disarm(&pfe->l7_hdr);
+    pfe->ai_gw_denied = 1; /* latched: no later byte from this client is parsed or relayed */
+    if (sp_client_eof_keep(pfe))
+      return 1;
+    shutdown(pfe->fd, SHUT_RDWR); /* no hold: the connection ends now */
+    return -1;
+  }
+  log_debug("[CREQ_REFUSE] fd=%d request cannot be framed (llhttp err=%d): 400",
+            pfe->fd, err);
+  /* Refused before its message begin: the earlier request's ID is forgotten
+   * as a begin with nothing owed forgets it, so this refusal is not recorded
+   * under it. Nothing is owed here (the owed case returned above), and the
+   * framer began this request at its first byte, whatever that byte was, so
+   * rid_prev_owed is this request's. */
+  proxy_request_id_request_begin(pfe);
+  if (sp_mcp_enabled(pfe))
+    return sp_mcp_h1_refuse(pfe, 400);
+  proxy_note_local_refusal(pfe, 400);
+  proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
+  sp_raw_refusal_write(pfe, smuggle_400, sizeof(smuggle_400) - 1,
+                       MSG_NOSIGNAL, AI_GW_STAGE_FRAMING);
+  shutdown(pfe->fd, SHUT_RDWR);
+  return -1;
+}
+
 
 /*
  * handle_client_data - Process data from active client connections
@@ -14926,7 +15105,7 @@ sp_h1_json_stream_read(proxy_fd_ent_t *pfe, const uint8_t *data, size_t len,
     pfe->json_guard_chunked = 0;
     pfe->stream_body_remaining = 0;
     pfe->http_hdrs_done = pfe->http_pok = pfe->http_body_complete = 0;
-    llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+    llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
   }
   return 0;
 }
@@ -15165,7 +15344,31 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * already up and no gate re-arm, requests 2..N never reach it. H/2 carries
        * its own framing and is counted by nghttp2, not here. */
       if (!pfe->h2_session && rc > 0) {
-        creq_feed(pfe, (char *)pfe->rcvbuf + pfe->rcv_off, (size_t)rc);
+        uint32_t fwd_before = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+        enum llhttp_errno ferr = creq_feed(pfe, (char *)pfe->rcvbuf + pfe->rcv_off, (size_t)rc);
+        /* A request the framer refuses is refused here, before the parse
+         * phase and the relay: no byte of it reaches a backend. */
+        int framed = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed) > 0;
+        int fv = creq_framing_verdict(ferr, framed, pfe->creq_not_http,
+                                      l7_policy_on((proxy_map_ent_t *)pfe->head));
+        /* A stream relayed as not HTTP stays so, whatever its later bytes
+         * look like. */
+        if (fv == CREQ_RELAY && !framed && ferr == HPE_INVALID_METHOD)
+          pfe->creq_not_http = 1;
+        if (fv != CREQ_RELAY) {
+          if (sp_h1_framing_refuse(pfe, fv, ferr, fwd_before) > 0)
+            goto burst_break;
+          return -1;
+        }
+        /* On a listener with an L7 policy a read carrying more than one
+         * request is refused the same way: the parse phase would route and
+         * decide it by its last request. */
+        if (pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head) &&
+            ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start)) {
+          if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)
+            goto burst_break;
+          return -1;
+        }
       }
 
       // Week 3: Check if this is HTTP/2 connection
@@ -15188,6 +15391,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             log_debug("[TCP_INSPECT] fd=%d (h2): header-completion deadline %ums exceeded "
                      "(slowloris guard) — dropping connection", fd,
                      proxy_hdr_deadline_ms(h2ent));
+            shutdown(pfe->fd, SHUT_RDWR);   /* as at the HTTP/1.1 deadline below */
             return -1;
           }
         }
@@ -15218,6 +15422,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           continue;
         memmove(pfe->rcvbuf, pfe->rcvbuf + consumed, (size_t)rc - consumed);
         rc -= (int)consumed;
+        creq_block_rebase(&pfe->creq_blk);
       }
       if (pfe->stream_body_remaining > 0 && rc > 0) {
         if (pfe->rfd[0] <= 0) {
@@ -15246,6 +15451,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if ((size_t)rc > sb_take) {
           memmove(pfe->rcvbuf, pfe->rcvbuf + sb_take, (size_t)rc - sb_take);
           rc = (int)((size_t)rc - sb_take);
+          creq_block_rebase(&pfe->creq_blk);
           /* fall through: remaining bytes start the next request (parse) */
         } else {
 #if defined(HAVE_SOCKOPS)
@@ -15303,6 +15509,12 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             ai_gw_boundary = 1;
         }
       }
+      /* An L7 policy decides every request on its listener: each one is
+       * framed again and decided at its dispatch (ka_l7_action). An
+       * AI-gateway connection keeps its own condition on a running stream,
+       * whose client bytes end the connection (STREAM_INTRUSION). */
+      int l7_boundary = pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head) &&
+                        (!ai_gw_conn || ai_gw_boundary);
       /* A service whose binding forwards identity owns the X-Auth-* family
        * on every request, and only the parse phase can keep that: it frames
        * the request and strips its header block once, wherever the reads
@@ -15376,7 +15588,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           log_debug("[EPP] fd=%d keep-alive boundary on an EPP rule: releasing the backend leg "
                     "(n_rfd=%d rfd0=%d)", pfe->fd, pfe->n_rfd, pfe->rfd[0]);
           proxy_release_rfd_ctx(pfe);
-        } else if (mcp_boundary || ai_gw_boundary ||
+        } else if (mcp_boundary || ai_gw_boundary || l7_boundary ||
                    (!ai_gw_conn &&
                     proxy_svc_forwards_netid((proxy_map_ent_t *)pfe->head))) {
           log_trace("[KA_FIX] fd=%d gate re-arm on live backend leg "
@@ -15418,7 +15630,11 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             log_debug("[TCP_INSPECT] fd=%d: header-completion deadline %ums exceeded "
                      "(slowloris guard) — dropping connection", fd,
                      proxy_hdr_deadline_ms(hent));
-            return -1;  /* restart/teardown — partial headers dropped at the deadline */
+            /* The -1 alone only ends this read: the notifier restarts its
+             * loop with the event consumed, and the next byte would arm the
+             * deadline again. The shutdown is what closes. */
+            shutdown(pfe->fd, SHUT_RDWR);
+            return -1;  /* partial headers dropped at the deadline */
           }
         }
 
@@ -15446,7 +15662,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                * HEADERS, and until then the h2 branch times from the first
                * byte. */
               pfe->parsed_off = 0;
-              llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+              llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
               if (proxy_h2_handle_client_data(pfe) < 0) {
                 proxy_h2_client_end_mark(pfe, SP_H2_END_SESSION_ERROR, 0, NULL);
                 log_error("[HTTP/2] fd=%d: Failed to handle client data", fd);
@@ -15471,6 +15687,39 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           for (size_t i = 0; i < preview_len; i++) {
             if (data_preview[i] < 32 || data_preview[i] > 126) data_preview[i] = '.';
           }
+        }
+
+        /* The routing parser decides on the fields its callbacks hand it,
+         * and hands a field that spans two reads as two pieces. So it is
+         * fed a head only once the framer, fed every read above, has seen
+         * that head end, and never a read the framer refused or a buffer
+         * that begins inside a request (sockproxy_creq_block.h).
+         * `fresh`: the routing parser would begin a request at the buffer's
+         * first byte. Not when it is inside a message (a body read after
+         * the head was forwarded; test_h1_route_gate pins this term). Not
+         * when it has parsed part of this buffer already (parsed_off > 0):
+         * it then continues a buffer whose start the gate has judged. No
+         * row pins the parsed_off term; no path found reaches the gate
+         * with parsed_off > 0 outside a message in a buffer whose start was
+         * not latched. It is kept so that such a path is not refused. */
+        int route_gate = creq_block_route_gate(&pfe->creq_blk,
+            pfe->parsed_off == 0 && pfe->parser.finish != HTTP_FINISH_UNSAFE);
+        /* Under WAIT the routing parser has not begun the request whose head
+         * is arriving, so its message begin has not armed the header clock,
+         * and http_hdrs_done is still the request before it. The clock
+         * follows the framer's head here: armed while a head is open, and
+         * started again when the head it waits on began in this read. */
+        if (creq_block_clock_restart(&pfe->creq_blk, route_gate,
+                                     sp_hdr_armed(&pfe->l7_hdr)))
+          proxy_hdr_arm(pfe, time(NULL), -1);
+        /* A completed request held behind that head waits at most twice
+         * the header deadline, however often a new head begins. */
+        pfe->creq_held_since = creq_block_held_since(&pfe->creq_blk, route_gate,
+                                                     pfe->creq_held_since, time(NULL));
+        if (creq_block_held_expired(pfe->creq_held_since, time(NULL),
+              (proxy_hdr_deadline_ms((proxy_map_ent_t *)pfe->head) + 999) / 1000)) {
+          shutdown(pfe->fd, SHUT_RDWR);
+          return -1;
         }
 
         // Reset flags before parsing
@@ -15501,8 +15750,13 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                   fd, to_parse, pfe->parsed_off, parse_preview);
 #endif
 
-        enum llhttp_errno err = llhttp_execute(&pfe->parser,
-                                (char *)pfe->rcvbuf + pfe->parsed_off, to_parse);
+        /* WAIT parses nothing and leaves parsed_off: the read takes the
+         * partial-request path, as an unfinished head always has. REFUSED
+         * takes the parse-error path below without running the parser. */
+        enum llhttp_errno err = route_gate == CREQ_ROUTE_WAIT ? HPE_OK :
+                                route_gate == CREQ_ROUTE_REFUSED ? HPE_USER :
+            llhttp_execute(&pfe->parser,
+                           (char *)pfe->rcvbuf + pfe->parsed_off, to_parse);
 
         if (sp_mcp_enabled(pfe) && err == HPE_PAUSED) {
           const char *end = llhttp_get_error_pos(&pfe->parser);
@@ -15528,7 +15782,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         }
 
         // Update how much we've parsed
-        pfe->parsed_off = pfe->rcv_off;
+        if (route_gate == CREQ_ROUTE_PARSE)
+          pfe->parsed_off = pfe->rcv_off;
 
         /* llhttp reports the Host callbacks only while parsing the headers.
          * A continuation read of the same request — an oversize JSON request
@@ -15549,7 +15804,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
            * Keyed on the header block being complete, not on http_hok: that flag
            * flips on the first "Host:" name, so a slowloris that sends "Host:" first
            * had its anchor cleared on its first partial read and was never dropped. */
-          if (pfe->http_hdrs_done) {
+          if (pfe->http_hdrs_done && route_gate != CREQ_ROUTE_WAIT) {
             sp_hdr_disarm(&pfe->l7_hdr);
             /* arm the member-data idle baseline. The request is now fully received and
              * about to be relayed to the member, so the timeoutMemberData deadline must start counting
@@ -15598,6 +15853,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           //                application/octet-stream, image/*, video/*, application/pdf, etc.
           // 
           int needs_body_inspection = sp_mcp_enabled(pfe) || pfe->http_body_media;
+          proxy_epval_t *ins_pool0 = sp_pool_first((proxy_map_ent_t *)pfe->head);
+          int l7_streams = ka_l7_body_streams(pfe->ka_reparse,
+              pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head),
+              ins_pool0 && ins_pool0->ai_gw_mode, sp_mcp_enabled(pfe));
 
           // a JSON body larger than SP_JSON_INSPECT_MAX can NEVER finish
           // buffering — rcvbuf is SP_SOCK_MSG_LEN and the partial-request path
@@ -15667,7 +15926,9 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                                                body_model, sizeof(body_model)) : 1;
               }
 
-              if (model_rc != 0) {
+              /* A later request on a policy listener streams without a model. */
+              int no_model = model_rc != 0 && l7_streams && route_body_at_limit;
+              if (model_rc != 0 && !no_model) {
                 if (proxy_send_local_100_continue(pfe) != 0)
                   return -1;
                 if (route_body_at_limit) {
@@ -15679,9 +15940,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 continue;
               }
 
-              sp_store_authoritative_body_model(
-                  pfe->prefix_key.model, sizeof(pfe->prefix_key.model),
-                  pfe->x_model_header, body_model);
+              if (!no_model)
+                sp_store_authoritative_body_model(
+                    pfe->prefix_key.model, sizeof(pfe->prefix_key.model),
+                    pfe->x_model_header, body_model);
               log_debug("[JSON_STREAM_MODEL] fd=%d model='%s' resolved from %zu "
                        "buffered body bytes", fd, pfe->prefix_key.model,
                        route_body_len);
@@ -15700,6 +15962,17 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
 
             // Fall through to backend setup code below
             // Remaining body will be streamed via proxy_multiplexor in burst loop
+          }
+
+          /* A later chunked body on a policy listener that cannot end in
+           * the buffer streams from here, as one that streams from its head. */
+          if (l7_streams && pfe->json_guard_chunked && pfe->http_hdrs_done &&
+              !pfe->http_pok &&
+              ka_l7_chunked_cannot_end(pfe->rcv_off >= (SP_SOCK_MSG_LEN * 95 / 100),
+                  pfe->json_stream_route_pending, pfe->json_guard_active)) {
+            pfe->http_body_complete = 1;
+            pfe->is_streamable = 1;
+            chunked_stream = 1;
           }
 
           // Backend setup conditions:
@@ -15887,6 +16160,33 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 .pool_gone  = sp_pool_is_unlinked((proxy_epval_t *)pfe->epv),
               };
               int ka_keep = !sp_mcp_enabled(pfe) && ka_leg_reusable(&ka_ctx, &ka_reason);
+              /* The listener's L7 policy decides this request too, before it
+               * may ride the leg the previous one set up. */
+              int ka_l7 = KA_L7_AS_TODAY;
+              if (l7_policy_on((proxy_map_ent_t *)pfe->head)) {
+                int l7_refs = 0;
+                int l7_v = l7_route_verdict(pfe, (proxy_map_ent_t *)pfe->head, &l7_refs);
+                uint32_t l7_before;
+                int l7_owed = sp_answer_owed_before(pfe, &l7_before);
+                ka_l7 = ka_l7_action(l7_v == L7_DISPATCH_TERMINATED ? KA_L7_VERDICT_TERMINAL :
+                                     l7_v == L7_DISPATCH_FORWARD ? KA_L7_VERDICT_FORWARD :
+                                     KA_L7_VERDICT_NONE, l7_refs, l7_owed);
+                if (ka_l7 == KA_L7_ANSWER) {
+                  /* REJECT, REDIRECT or no route matched: answered as a
+                   * first request is, and the connection ends. */
+                  (void)l7_route_dispatch(pfe, (proxy_map_ent_t *)pfe->head, NULL);
+                  return -1;
+                }
+                if (ka_l7 == KA_L7_END) {
+                  log_debug("[L7_POLICY] fd=%d request %u decided while an answer is owed: "
+                            "nothing written, the connection ends", pfe->fd, l7_before + 1);
+                  if (sp_l7_end_owed(pfe, l7_before) > 0)
+                    goto burst_break;
+                  return -1;
+                }
+              }
+              if (ka_l7 == KA_L7_RELEASE)
+                ka_keep = 0;
               /* Prefix routing: a kept leg is released only when this request,
                * on a new connection, would get a radix HIT that excludes the
                * kept endpoint; it then takes the release a model change takes. */
@@ -15899,7 +16199,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
               } else if (ka_ctx.leg_live) {
                 log_debug("[KA_FIX] fd=%d releasing backend leg fd=%d ep=%d (%s) "
                          "before re-selecting", pfe->fd, pfe->rfd[0],
-                         pfe->ep_num, ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
+                         pfe->ep_num, ka_l7 == KA_L7_RELEASE ? "l7 route members" :
+                         ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
                 proxy_release_rfd_ctx(pfe);
               }
             }
@@ -16013,6 +16314,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                        pfe->http_pok, pfe->http_hok, pfe->http_body_complete, pfe->http_content_length);
               log_error("   Parsed: %zu bytes, Content-Length: %zu, Body complete: %d",
                        pfe->parsed_off, pfe->http_content_length, pfe->http_body_complete);
+              shutdown(pfe->fd, SHUT_RDWR);   /* the -1 alone only ends this read */
               return -1; // Restart
             }
           }
@@ -16126,7 +16428,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           pd_cleanup(pfe);
           pfe->pd_phase = PD_PHASE_NONE;
 
-          llhttp_init(&pfe->parser, HTTP_BOTH, &pfe->settings);
+          llhttp_init(&pfe->parser, HTTP_REQUEST, &pfe->settings);
           phurl = NULL;
         }
 

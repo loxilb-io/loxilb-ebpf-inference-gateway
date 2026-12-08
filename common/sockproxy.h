@@ -1242,11 +1242,13 @@ struct proxy_fd_ent {
   uint8_t  creq_parser_inited;
   creq_block_t cresp_blk;            // the same for a backend read and its response, kept by the response framer
   creq_block_t creq_blk;             // where the last client read stands in its request (sockproxy_creq_block.h)
+  uint8_t  creq_not_http;             // the stream was relayed as not HTTP from its first byte (creq_framing_verdict)
   /* A connection whose pool is gone (sockproxy_held_conn.h). Set on the
    * client's worker: creq_fwd_at_read before each read is framed, the rest
    * when a read is not relayed (held_end under this entry's lock). Read by
    * the relay's writes under that lock and by the 1 Hz pass. */
   uint32_t creq_fwd_at_read;         // requests framed before the read being framed
+  int64_t creq_held_since;          // a completed request waits behind a head since (0: none)
   uint32_t held_end_upto;            // answers to deliver before the connection ends
   _Atomic uint8_t held_end;          // the connection ends once they are out
   _Atomic uint8_t h1_upgrade_asked;  // an upgrade request was framed: never ended as idle
@@ -1485,6 +1487,8 @@ struct proxy_fd_ent {
   uint8_t http_is_post;    // 1 = the request line's method is POST (capacity
                            // permits apply to inference POSTs only)
   char last_header_name[128];
+  uint8_t host_lines;      // Host lines in this request's head (exact name)
+  uint8_t host_val;        // 1 = one of them had a non-empty value
   struct sp_mcp_capture *mcp_capture; /* Allocated only on explicit MCP H1 rules. */
   _Atomic uint8_t mcp_inflight; /* H1 permits one request until its response is framed. */
   uint8_t mcp_retry_pending; /* Only a failed, not yet connected H1 backend leg. */
@@ -1753,6 +1757,10 @@ struct proxy_fd_ent {
                                       // socket shut down). Read after llhttp_execute to keep a policy
                                       // denial out of the parse-error fallback, which relays the buffer
                                       // raw to a backend -- the exact path a denial must never take.
+                                      // Also set, on any rule kind, when a request is refused while an
+                                      // earlier answer is still owed (sp_h1_framing_refuse,
+                                      // sp_l7_end_owed): it then means only "read nothing more from this
+                                      // client"; nothing that counts, records or tears down reads it.
   uint8_t  ai_gw_stream_gated;        // 1 = the AI gate already admitted this STREAMED request at the
                                       // dispatch site (the parser never completes a streamed body, so
                                       // on_message_complete cannot run it). Cleared at the request

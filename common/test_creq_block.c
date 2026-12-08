@@ -48,12 +48,13 @@ static int checks   = 0;
 typedef struct conn {
   llhttp_t parser;
   creq_block_t blk;
+  int framed;           /* header blocks framed on the connection (cresp_forwarded) */
 } conn_t;
 
 static llhttp_settings_t settings;
 
 static int on_begin(llhttp_t *p)     { creq_block_msg_begin(&((conn_t *)p->data)->blk); return 0; }
-static int on_hdrs_done(llhttp_t *p) { creq_block_hdrs_done(&((conn_t *)p->data)->blk); return 0; }
+static int on_hdrs_done(llhttp_t *p) { ((conn_t *)p->data)->framed++; creq_block_hdrs_done(&((conn_t *)p->data)->blk); return 0; }
 static int on_done(llhttp_t *p)      { creq_block_msg_done(&((conn_t *)p->data)->blk); return 0; }
 
 static void
@@ -66,10 +67,12 @@ conn_init(conn_t *c)
   llhttp_init(&c->parser, HTTP_REQUEST, &settings);
   c->parser.data = c;
   creq_block_reset(&c->blk);
+  c->framed = 0;
 }
 
-/* The gateway's creq_feed, step for step. */
-static void
+/* The gateway's creq_feed, step for step. Returns the framer's verdict on
+ * the read, as creq_feed does. */
+static enum llhttp_errno
 feed(conn_t *c, const char *rd, size_t len)
 {
   enum llhttp_errno e;
@@ -77,20 +80,21 @@ feed(conn_t *c, const char *rd, size_t len)
   creq_block_read_begin(&c->blk);
   if (llhttp_get_errno(&c->parser) == HPE_PAUSED_UPGRADE) {
     creq_block_read_end(&c->blk, 0);
-    return;
+    return HPE_PAUSED_UPGRADE;
   }
   e = llhttp_execute(&c->parser, rd, len);
   if (e == HPE_PAUSED_UPGRADE) {
     creq_block_read_end(&c->blk, 1);
-    return;
+    return e;
   }
   if (e != HPE_OK && e != HPE_PAUSED) {
     llhttp_init(&c->parser, HTTP_REQUEST, &settings);
     c->parser.data = c;
     creq_block_read_end(&c->blk, 0);
-    return;
+    return e;
   }
   creq_block_read_end(&c->blk, 1);
+  return e;
 }
 
 /* sp_h1_switched's part on the request framer, asked before each client
@@ -384,6 +388,186 @@ test_upgrade(void)
         "a body that says Connection: Upgrade: no upgrade");
 }
 
+/* ---- a read the framer refuses: 400 and the close, before any byte of it
+ * reaches a backend; only a stream that was never HTTP keeps the raw relay,
+ * and only on a listener without an L7 policy ---- */
+
+/* One read on a fresh connection; the verdict the read loop acts on. */
+static int
+verdict_of(const char *rd, size_t len, int policy)
+{
+  conn_t c;
+  enum llhttp_errno e;
+
+  conn_init(&c);
+  e = feed(&c, rd, len);
+  return creq_framing_verdict(e, c.framed > 0, 0, policy);
+}
+
+#define V(s, pol) verdict_of((s), sizeof(s) - 1, (pol))
+#define FEED(c, s) feed((c), (s), sizeof(s) - 1)
+
+static void
+test_framing_verdict(void)
+{
+  conn_t c;
+  enum llhttp_errno e;
+  int lost;
+
+  CHECK(V("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0) == CREQ_RELAY, "a valid request is relayed");
+  CHECK(V("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 0) == CREQ_REFUSE,
+        "Content-Length then Transfer-Encoding is refused");
+  CHECK(V("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n", 0) == CREQ_REFUSE,
+        "Transfer-Encoding then Content-Length is refused");
+  CHECK(V("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", 0) == CREQ_REFUSE,
+        "a duplicate Content-Length is refused");
+  CHECK(V("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n", 0) == CREQ_REFUSE,
+        "a Transfer-Encoding that does not end in chunked is refused");
+  CHECK(V("GET / HTTP/1.1\r\nHost: a\r\nX-A: a\r\n b\r\n\r\n", 0) == CREQ_REFUSE, "an obs-fold is refused");
+  CHECK(V("GET / HTTP/1.1\r\nHost: a\r\nX-A\x01: a\r\n\r\n", 0) == CREQ_REFUSE, "an invalid header character is refused");
+  CHECK(V("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n", 0) == CREQ_REFUSE, "a bad chunk size is refused");
+  CHECK(V("GET / HTTX/1.1\r\n\r\n", 0) == CREQ_REFUSE, "a malformed request line after a method is refused");
+  CHECK(V("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nGET / HTTP/1.1\r\n\r\n", 0) == CREQ_REFUSE,
+        "bytes after a request that said Connection: close are refused");
+  CHECK(V("HELLO-NOT-HTTP \x00\x01\r\n", 0) == CREQ_RELAY, "a stream that is not HTTP from its first byte is relayed (no L7 policy)");
+  CHECK(V("HELLO-NOT-HTTP \x00\x01\r\n", 1) == CREQ_CLOSE, "and closed, nothing written, on a listener with an L7 policy");
+  CHECK(V("GET /a HTTP/1.1\r\nHost: a\r\n\r\nXYZ /b HTTP/1.1\r\n\r\n", 0) == CREQ_REFUSE,
+        "a complete request and an unframeable one in one read are refused whole: the first is not relayed");
+  CHECK(creq_framing_verdict(HPE_OK, 0, 1, 1) == CREQ_CLOSE,
+        "a stream already relayed as not HTTP is closed once its listener has an L7 policy");
+  CHECK(creq_framing_verdict(HPE_OK, 0, 1, 0) == CREQ_RELAY,
+        "and keeps its relay on a listener without one");
+  CHECK(V("\x16\x03\x01\x00\x10", 0) == CREQ_RELAY, "a TLS record on a plaintext port is a stream that is not HTTP");
+  CHECK(V("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 0) == CREQ_RELAY, "an HTTP/2 preface keeps today's path");
+  CHECK(V("GET / HTTP/1.1\r\nHost: a\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", 0) == CREQ_RELAY,
+        "an empty line between two requests is not a malformed request");
+  CHECK(V("\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", 0) == CREQ_RELAY, "nor one before the first");
+
+  /* A connection that was HTTP: garbage after a request is a malformed request. */
+  conn_init(&c);
+  e = FEED(&c, "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+  CHECK(creq_framing_verdict(e, c.framed > 0, 0, 0) == CREQ_RELAY, "keep-alive: the first request is relayed");
+  e = FEED(&c, "XYZ /admin\r\n\r\n");
+  CHECK(creq_framing_verdict(e, c.framed > 0, 0, 0) == CREQ_REFUSE, "keep-alive: garbage as the next request is refused");
+  conn_init(&c);
+  e = FEED(&c, "GET / HTTP/1.1\r\nHost: a\r\n\r\nXYZ /admin\r\n\r\n");
+  CHECK(creq_framing_verdict(e, c.framed > 0, 0, 0) == CREQ_REFUSE, "the same, both in one read");
+
+  /* A stream already relayed as not HTTP stays relayed, whatever its later
+   * bytes look like. */
+  conn_init(&c);
+  e = FEED(&c, "HELLO\r\n");
+  lost = creq_framing_verdict(e, c.framed > 0, 0, 0) == CREQ_RELAY && e != HPE_OK;
+  e = FEED(&c, "GET / HTTP/1.1\r\n\r\n");
+  CHECK(lost && creq_framing_verdict(e, c.framed > 0, lost, 0) == CREQ_RELAY,
+        "a stream that was not HTTP stays on the raw relay");
+
+  /* After a 101 the framer is paused and the read is not framed. */
+  conn_init(&c);
+  e = FEED(&c, "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  CHECK(e == HPE_PAUSED_UPGRADE && creq_framing_verdict(e, c.framed > 0, 0, 1) == CREQ_RELAY, "an upgrade request is relayed");
+  (void)next_read(&c, 1);
+  e = FEED(&c, "\x81\x85garbage");
+  CHECK(creq_framing_verdict(e, c.framed > 0, 0, 1) == CREQ_RELAY, "bytes after a 101 are relayed");
+}
+
+/* ---- the header clock while the gate waits (handle_client_data) ----
+ * The read path's two steps on the clock, in its order, for one read at
+ * `now` (whole seconds, the clock's resolution), deadline 3 s: the judgment
+ * before the parse (a head the routing parser is in), then the arm while the
+ * gate waits. The routing parser's
+ * own steps (its message begin arms an unarmed clock, its headers complete
+ * disarms it) are taken when the gate lets it parse. */
+typedef struct clk { int armed; long start; int hdrs_done; } clk_t;
+
+static int
+clk_read(conn_t *c, clk_t *k, const char *rd, long now)
+{
+  feed(c, rd, strlen(rd));
+  int gate = creq_block_route_gate(&c->blk, 0);
+  if (k->armed && !k->hdrs_done && now - k->start > 3)
+    return -1;                                   /* refused at the deadline */
+  if (creq_block_clock_restart(&c->blk, gate, k->armed)) {
+    k->armed = 1;
+    k->start = now;
+  }
+  if (gate == CREQ_ROUTE_PARSE && !c->blk.in_head) {
+    k->hdrs_done = 1;                            /* the routing parser saw the head end */
+    k->armed = 0;
+  }
+  return 0;
+}
+
+static void
+test_hdr_clock(void)
+{
+  conn_t c;
+  clk_t k;
+
+  printf("the header clock while the gate waits:\n");
+  /* a: head A takes 2.5 s; the read that completes it begins head B, which
+   * completes 1 s later. */
+  conn_init(&c); memset(&k, 0, sizeof(k));
+  CHECK(clk_read(&c, &k, "GET /ok HTTP/1.1\r\nHo", 0) == 0 && k.armed && k.start == 0,
+        "a: head A's first read starts the clock");
+  CHECK(clk_read(&c, &k, "st: a\r\n\r\nGET /ok HTTP/1.1\r\nHo", 2) == 0 && k.start == 2,
+        "a: the read that ends A and begins B restarts the clock for B");
+  CHECK(clk_read(&c, &k, "st: a\r\n\r\n", 4) == 0,
+        "a: B, complete 2 s after it began, is not refused (A began 4 s ago)");
+  /* the body upload is never judged */
+  conn_init(&c); memset(&k, 0, sizeof(k));
+  clk_read(&c, &k, "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\n\r\n", 0);
+  int ok = 1;
+  for (long t = 1; t <= 40; t++)
+    ok &= clk_read(&c, &k, "x", t / 4) == 0 && !k.armed;
+  CHECK(ok, "a 40-byte body one byte per read over 10 s: never judged, no clock");
+  /* one head over many reads keeps its first start */
+  conn_init(&c); memset(&k, 0, sizeof(k));
+  clk_read(&c, &k, "GET /ok HTT", 0);
+  clk_read(&c, &k, "P/1.1\r\n", 1);
+  clk_read(&c, &k, "Host: a\r\n", 2);
+  CHECK(k.start == 0, "a head over three reads keeps the start of its first byte");
+  CHECK(clk_read(&c, &k, "X-A: b\r\n", 4) == -1, "and is refused once it is older than the deadline");
+
+  /* A request the framer completed, held because the read that ended it
+   * began the next head, waits at most twice the deadline (3 s here). The
+   * clock reads 100 + t; 0 means nothing is held. */
+  long held = 0;
+  conn_init(&c);
+  creq_block_t *b = &c.blk;
+  feed_str(&c, "GET /1 HTT");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  CHECK(held == 0, "rwait: a head still arriving holds nothing");
+  int closed_at = -1;
+  for (long t = 2; t <= 20 && closed_at < 0; t += 2) {
+    char rd[64];
+    snprintf(rd, sizeof(rd), "P/1.1\r\nHost: a\r\n\r\nGET /%ld HTT", t);
+    feed(&c, rd, strlen(rd));
+    held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100 + t);
+    if (creq_block_held_expired(held, 100 + t, 3))
+      closed_at = (int)t;
+  }
+  CHECK(held == 102, "rwait: the first request completed at 2 s is held from then");
+  CHECK(closed_at == 10, "rwait: closed at the first read past twice the deadline (got %d)", closed_at);
+  conn_init(&c); b = &c.blk; held = 0;
+  feed_str(&c, "GET /a HTTP/1.1\r\nHo");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  feed_str(&c, "st: a\r\n\r\nGET /b HTTP/1.1\r\nHo");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 102);
+  CHECK(held == 102 && !creq_block_held_expired(held, 102, 3), "row a: A held from 2 s");
+  feed_str(&c, "st: a\r\n\r\n");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 103);
+  CHECK(held == 0, "row a: B complete, the gate parses: nothing held");
+  conn_init(&c); b = &c.blk; held = 0;
+  feed_str(&c, "POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  feed_str(&c, "cdGET /b HTTP/1.1\r\nHo");
+  held = creq_block_held_since(b, creq_block_route_gate(b, 0), held, 100);
+  CHECK(held == 100 && b->rd_done == 1, "row b: request 1 ended in the read that began B: held from 0 s");
+  CHECK(!creq_block_held_expired(held, 104, 3), "row b: B complete 4 s later is inside twice the deadline");
+  CHECK(creq_block_held_expired(held, 107, 3), "row b: past twice the deadline it would close");
+}
+
 int
 main(void)
 {
@@ -393,6 +577,8 @@ main(void)
   test_recovers_after_garbage();
   test_every_cut();
   test_upgrade();
+  test_framing_verdict();
+  test_hdr_clock();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }
