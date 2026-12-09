@@ -840,6 +840,17 @@ void mtls_backend_installed(const proxy_arg_t *arg, struct betls_installed *out)
     }
 }
 
+void mtls_frontend_installed(const proxy_arg_t *arg, struct fetls_installed *out)
+{
+    if (!arg->have_ssl) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    fetls_installed_from(arg->frontend_mtls_mode, arg->require_client_cn,
+                         arg->client_cn_pattern, arg->client_ca_path,
+                         arg->client_crl_path, out);
+}
+
 /**
  * mtls_backend_set_identity - name the endpoint one backend connection expects
  * @ssl: the connection's handle, before its handshake

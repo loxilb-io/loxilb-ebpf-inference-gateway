@@ -65,6 +65,17 @@ int mtls_backend_set_identity(SSL *ssl, uint32_t epip);
 void mtls_backend_installed(const proxy_arg_t *arg, struct betls_installed *out);
 
 /**
+ * mtls_frontend_installed - what a frontend context built from @arg verifies
+ * @arg: the rule
+ * @out: the client certificate policy and the identity of the CA and CRL
+ *       files behind it; all zero when the rule verifies no client
+ *
+ * Call it before the context is built: a file replaced in between is then
+ * seen as a change the next time.
+ */
+void mtls_frontend_installed(const proxy_arg_t *arg, struct fetls_installed *out);
+
+/**
  * mtls_match_cn_pattern - Match certificate CN against pattern
  * @cert: X509 certificate
  * @pattern: Pattern to match (supports wildcards like "*.example.com")

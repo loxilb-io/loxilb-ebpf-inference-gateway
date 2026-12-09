@@ -3620,6 +3620,7 @@ proxy_backend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
  * policy is replaced. */
 struct proxy_takeover {
   void *ssl_ctx;                      /* NULL: the rule does not terminate TLS */
+  struct fetls_installed fe_tls;      /* what ssl_ctx verifies clients with */
   void *ssl_epctx;                    /* NULL: the rule does not re-encrypt */
   struct proxy_retired_ctx *retire;   /* holds the backend context in service */
 };
@@ -3647,6 +3648,9 @@ proxy_takeover_prepare(proxy_map_ent_t *ent, proxy_arg_t *arg, struct proxy_take
     }
   }
   if (arg->have_ssl) {
+#ifdef HAVE_MTLS
+    mtls_frontend_installed(arg, &t->fe_tls);
+#endif
     t->ssl_ctx = proxy_frontend_ctx_build(&ent->key, arg);
     if (t->ssl_ctx == NULL) {
       proxy_takeover_drop(t);
@@ -3696,6 +3700,10 @@ proxy_listener_revive(proxy_map_ent_t *ent, proxy_arg_t *arg, struct proxy_takeo
     SSL_CTX_set_tlsext_servername_arg(nctx, &ent->val.frontend_protocol_cap);
   }
   __atomic_store_n(&ent->val.ssl_ctx, nctx, __ATOMIC_RELEASE);
+  ent->val.fe_tls = t->fe_tls;
+  if (old) {
+    ent->val.fe_tls_gen++;
+  }
   ent->val.have_ssl = arg->have_ssl;
   proxy_frontend_ctx_drop(ent->val.ssl_ctx_retired);
   ent->val.ssl_ctx_retired = old;
@@ -4457,6 +4465,10 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
 #endif
 
   if (arg->have_ssl) {
+#ifdef HAVE_MTLS
+    /* Read before the context is: a file replaced in between is a change. */
+    mtls_frontend_installed(arg, &node->val.fe_tls);
+#endif
     ssl_ctx = proxy_frontend_ctx_build(&node->key, arg);
     if (ssl_ctx == NULL) {
       proxy_add_entry_abort(node, NULL, NULL);

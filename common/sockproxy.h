@@ -24,6 +24,7 @@
 #include "sockproxy_qos.h"  /* Tier-1 byte-shaper config + bucket (proxy_map_ent members) */
 #include "sockproxy_l7trust.h"  /* trusted-proxy ranges + hop list (proxy_map_ent members) */
 #include "sockproxy_betls_state.h"  /* installed backend TLS policy (proxy_val members) */
+#include "sockproxy_fetls_state.h"  /* installed client certificate policy (proxy_val members) */
 #include "sockproxy_abandon.h"      /* unfinished-stream accounting + stalled-client policy */
 #include "sockproxy_obj_hint.h"     /* the objective a request asks for by header (proxy_fd_ent member) */
 #include "sockproxy_llmd.h"         /* the llm-d TTL a request asks for by header (proxy_fd_ent member) */
@@ -873,6 +874,8 @@ typedef struct proxy_val {
   /* The frontend context a kept listener had before a rule took it over
    * again: out of service, freed at the next takeover or with the listener. */
   void *ssl_ctx_retired;
+  struct fetls_installed fe_tls;     /* what ssl_ctx verifies clients with */
+  uint32_t fe_tls_gen;               /* +1 on every replacement */
   /* Replaced in place when the rule's backend TLS policy changes. Read it
    * once per use with proxy_ent_epctx(); a context taken out of service
    * stays allocated on ssl_epctx_retired until the listener goes, so a
