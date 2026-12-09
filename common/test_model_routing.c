@@ -8,6 +8,7 @@
 #include "uthash.h"
 #include "sockproxy_internal.h"
 #include "sockproxy_routing.h"
+#include "sockproxy_radix_cfg.h"
 
 static void
 add_pool(proxy_map_ent_t *service, proxy_epval_t *pool, const char *key,
@@ -402,11 +403,38 @@ static void set_pd(proxy_epval_t *p)      { p->pd_disagg_enabled = 1; }
 static void set_mcp(proxy_epval_t *p)     { p->mcp_stateless = 1; }
 static void set_epp(proxy_epval_t *p)     { p->epp_mode = 1; }
 static void set_kv(proxy_epval_t *p)      { p->kv_exact_mode = 3; }
-static void set_radix(proxy_epval_t *p)   { p->radix = (struct radix_pool *)p; }
 static void set_session(proxy_epval_t *p) { p->session_header_enabled = 1; }
 static void set_chwbl(proxy_epval_t *p)   { p->select = PROXY_SEL_CHWBL; }
 static void set_gpu(proxy_epval_t *p)     { p->select = PROXY_SEL_GPU_AWARE; }
 static void set_wrrh(proxy_epval_t *p)    { p->select = PROXY_SEL_WRR_HASH; }
+
+/* Prefix routing switched on and off on one pool through the rule's own
+ * writer: the object stays when it is off, and the listener passes the
+ * body again. */
+static void
+body_radix_rows(void)
+{
+  proxy_map_ent_t l = {0};
+  proxy_epval_t plain, r;
+  proxy_arg_t arg;
+
+  memset(&arg, 0, sizeof(arg));
+  add_pool(&l, &plain, "app.example|/a", 1641);
+  add_pool(&l, &r, "app.example|/b", 1642);
+  arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_OFF;
+  assert(sp_radix_apply(&r, &arg) == SP_RADIX_NONE);
+  body_row("plain pool and a pool, prefix routing off", &l, 0);
+  arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_RADIX;
+  assert(sp_radix_apply(&r, &arg) == SP_RADIX_CREATED);
+  body_row("the same pool, prefix routing switched on", &l, 1);
+  arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_OFF;
+  assert(sp_radix_apply(&r, &arg) == SP_RADIX_DISABLED && r.radix != NULL);
+  body_row("the same pool, prefix routing switched off", &l, 0);
+  radix_pool_free(r.radix);
+  r.radix = NULL;
+  HASH_CLEAR(hh, l.val.ephash);
+  assert(sp_pool_index_publish(&l) == 0);
+}
 
 static void
 test_listener_reads_body(void)
@@ -461,7 +489,7 @@ test_listener_reads_body(void)
   body_reader_row("plain pool and an MCP pool", set_mcp);
   body_reader_row("plain pool and an EPP pool", set_epp);
   body_reader_row("plain pool and a KV-exact pool", set_kv);
-  body_reader_row("plain pool and a prefix-routing pool", set_radix);
+  body_radix_rows();
   body_reader_row("plain pool and a session-header pool", set_session);
   body_reader_row("plain pool and a select CHWBL pool", set_chwbl);
   body_reader_row("plain pool and a select GPU-aware pool", set_gpu);

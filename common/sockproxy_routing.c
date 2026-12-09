@@ -27,6 +27,7 @@
 #include "log.h"
 #include "sockproxy_internal.h" /* includes sockproxy.h    */
 #include "sockproxy_routing.h"
+#include "sockproxy_radix_cfg.h"
 
 // ============================================================================
 // P6: Host + Path Prefix Routing Helpers
@@ -407,7 +408,7 @@ sp_route_reads_body(const proxy_map_ent_t *ent)
 
     if (sp_pool_key_model(p)[0] != '\0' || p->ai_gw_mode ||
         p->pd_disagg_enabled || p->mcp_stateless || p->epp_mode ||
-        p->kv_exact_mode || p->radix || p->session_header_enabled ||
+        p->kv_exact_mode || sp_radix_active(p) || p->session_header_enabled ||
         p->select == PROXY_SEL_CHWBL || p->select == PROXY_SEL_GPU_AWARE ||
         p->select == PROXY_SEL_WRR_HASH) {
       return 1;
