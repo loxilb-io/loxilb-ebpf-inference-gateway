@@ -4039,6 +4039,37 @@ proxy_get_backend_tls_state(proxy_ent_t *key, struct proxy_betls_state *out)
   return ret;
 }
 
+int
+proxy_get_frontend_tls_state(proxy_ent_t *key, struct proxy_fetls_state *out)
+{
+  proxy_map_ent_t *ent;
+  int ret = -ENOENT;
+
+  if (!key || !out) {
+    return -EINVAL;
+  }
+  memset(out, 0, sizeof(*out));
+  PROXY_LOCK();
+  for (ent = proxy_struct->head; ent; ent = ent->next) {
+    if (!cmp_proxy_ent(&ent->key, key)) {
+      continue;
+    }
+    const struct fetls_installed *in = &ent->val.fe_tls;
+
+    out->have_ssl = ent->val.ssl_ctx != NULL;
+    out->mode = in->mode;
+    out->require_cn = in->require_cn;
+    out->crl_loaded = in->fp[FETLS_FP_CRL].ino != 0;
+    out->generation = ent->val.fe_tls_gen;
+    memcpy(out->cn_pattern, in->cn_pattern, sizeof(out->cn_pattern));
+    memcpy(out->ca_path, in->ca_path, sizeof(out->ca_path));
+    ret = 0;
+    break;
+  }
+  PROXY_UNLOCK();
+  return ret;
+}
+
 /* connectionLimit observability for a fullproxy listener: the live client
  * gauge, the ceiling in force and the refusals so far. The control plane
  * reads it per rule (DpCtStatsRollup) so activeConns reports the same count

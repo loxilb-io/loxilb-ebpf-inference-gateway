@@ -2690,6 +2690,18 @@ struct proxy_betls_state {
 };
 /* Returns 0 and fills *out, or -ENOENT when no listener has this key. */
 int proxy_get_backend_tls_state(struct proxy_ent *key, struct proxy_betls_state *out);
+/* The client certificate policy a listener has installed, for reporting. */
+struct proxy_fetls_state {
+  uint8_t have_ssl;             /* the listener terminates TLS at all */
+  uint8_t mode;                 /* 0 none, 1 optional, 2 required */
+  uint8_t require_cn;
+  uint8_t crl_loaded;           /* a revocation list was read with the CA */
+  uint32_t generation;          /* 0 as created, +1 per replacement */
+  char cn_pattern[256];         /* "" unless require_cn */
+  char ca_path[256];
+};
+/* Returns 0 and fills *out, or -ENOENT when no listener has this key. */
+int proxy_get_frontend_tls_state(struct proxy_ent *key, struct proxy_fetls_state *out);
 /* Live client-connection gauge and refusal count of a listener
  * (connectionLimit on a fullproxy rule). 0 on success, -1 when no listener
  * matches the key. */
