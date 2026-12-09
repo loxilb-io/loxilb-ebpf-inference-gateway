@@ -870,10 +870,12 @@ typedef struct proxy_val {
   int have_ssl;
   int have_epssl;
   int sched_free;
+  /* Replaced in place when a rule takes over a kept listener, or when a
+   * file the client certificate policy reads changes. Read it once per use;
+   * a context taken out of service is given up after a grace period
+   * (sockproxy_qsbr.h), so a reader that loaded it just before the swap
+   * still holds a live one. */
   void *ssl_ctx;
-  /* The frontend context a kept listener had before a rule took it over
-   * again: out of service, freed at the next takeover or with the listener. */
-  void *ssl_ctx_retired;
   struct fetls_installed fe_tls;     /* what ssl_ctx verifies clients with */
   uint32_t fe_tls_gen;               /* +1 on every replacement */
   /* Replaced in place when the rule's backend TLS policy changes. Read it
