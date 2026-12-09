@@ -390,6 +390,32 @@ sp_route_hostless(const proxy_map_ent_t *ent, const char *model,
   return SP_HOSTLESS_MODEL;
 }
 
+/* A pool reads the body when its rule names a model (the key's third field;
+ * a path that holds '|' reads as one, so such a listener goes on reading) or
+ * routes, checks or balances by the body. One such pool decides for the
+ * listener; a listener with an L7 policy, and one with no pool, go on reading. */
+int
+sp_route_reads_body(const proxy_map_ent_t *ent)
+{
+  const sp_pool_index_t *ix = sp_pool_index(ent);
+
+  if (!ix || ix->n == 0 || l7_policy_on(ent)) {
+    return 1;
+  }
+  for (uint32_t i = 0; i < ix->n; i++) {
+    const proxy_epval_t *p = ix->order[i];
+
+    if (sp_pool_key_model(p)[0] != '\0' || p->ai_gw_mode ||
+        p->pd_disagg_enabled || p->mcp_stateless || p->epp_mode ||
+        p->kv_exact_mode || p->radix || p->session_header_enabled ||
+        p->select == PROXY_SEL_CHWBL || p->select == PROXY_SEL_GPU_AWARE ||
+        p->select == PROXY_SEL_WRR_HASH) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* The default reservation of the pool a request's host, path and model
  * select: the lookup dispatch runs, read for one field. host NULL = no
  * usable Host, where dispatch asks sp_route_hostless. 0 when no pool

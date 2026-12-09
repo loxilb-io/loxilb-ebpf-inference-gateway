@@ -10410,6 +10410,7 @@ handle_on_message_begin(llhttp_t* parser)
     pfe->http_corr_field = 0;
     pfe->json_guard_active = pfe->json_guard_streaming = 0;
     pfe->json_guard_chunked = pfe->json_guard_tail_len = 0;
+    pfe->body_pass = 0;
     sp_json_scan_init(&pfe->json_scan);
     /* ... and so does its header clock. On request 1 the read path armed
      * it at the first byte already. */
@@ -11899,8 +11900,15 @@ handle_on_headers_complete(llhttp_t* parser)
   if (pfe->odir == 0 && pfe->http_content_type_count > 1 && !sp_mcp_enabled(pfe))
     return sp_h1_json_refuse(pfe, "duplicate_content_type");
   pfe->json_guard_chunked = (parser->flags & F_CHUNKED) != 0;
+  /* A JSON or form body is read for a model only where a rule of the
+   * listener routes by what it holds. A build with a body scanner compiled
+   * in goes on reading every body. */
+#if !defined(HAVE_PII_DETECTION) && !defined(HAVE_LLAMAFIREWALL)
+  if (pfe->odir == 0 && pfe->http_body_media && pfe->head)
+    pfe->body_pass = !sp_route_reads_body((const proxy_map_ent_t *)pfe->head);
+#endif
   if (pfe->odir == 0 && (pfe->http_body_media & SP_H1_MEDIA_JSON) &&
-      !sp_mcp_enabled(pfe) &&
+      !sp_mcp_enabled(pfe) && !pfe->body_pass &&
       (pfe->http_content_length || pfe->json_guard_chunked))
     pfe->json_guard_active = 1;
   if (sp_mcp_enabled(pfe)) return sp_mcp_h1_headers(pfe, parser);
@@ -15852,7 +15860,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           // This includes: multipart/form-data, text/html, text/plain, text/css, 
           //                application/octet-stream, image/*, video/*, application/pdf, etc.
           // 
-          int needs_body_inspection = sp_mcp_enabled(pfe) || pfe->http_body_media;
+          int needs_body_inspection = sp_mcp_enabled(pfe) ||
+              (pfe->http_body_media && !pfe->body_pass);
           proxy_epval_t *ins_pool0 = sp_pool_first((proxy_map_ent_t *)pfe->head);
           int l7_streams = ka_l7_body_streams(pfe->ka_reparse,
               pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head),
@@ -16081,7 +16090,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 // Try to extract LLM prefix from JSON (OpenAI-specific, optional)
                 log_debug("[PREFIX_EXTRACT_ATTEMPT] fd=%d: Trying to extract prefix from JSON body_len=%zu",
                           fd, body_len);
-                int prefix_rc = pfe->json_guard_active ?
+                int prefix_rc = pfe->body_pass ? -1 : pfe->json_guard_active ?
                     extract_llm_prefix_scanned(body_start, body_len, &pfe->json_scan,
                                                &pfe->prefix_key) :
                     extract_llm_prefix(body_start, body_len, &pfe->prefix_key);
@@ -16118,7 +16127,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 if (pfe->json_guard_active) {
                   snprintf(pfe->user_id, sizeof(pfe->user_id), "%s", pfe->json_scan.user);
                   pfe->has_user_id = pfe->user_id[0] != 0;
-                } else if (extract_user_id(body_start, body_len,
+                } else if (!pfe->body_pass &&
+                           extract_user_id(body_start, body_len,
                                            pfe->user_id, sizeof(pfe->user_id)) == 0) {
                   pfe->has_user_id = 1;
                 }

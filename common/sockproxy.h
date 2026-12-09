@@ -1465,6 +1465,10 @@ struct proxy_fd_ent {
    * is complete; acknowledge Expect locally at most once while waiting. */
   uint8_t json_stream_route_pending;
   uint8_t json_stream_continue_sent;
+  /* This request's body is passed as it came: no pool of the listener reads
+   * it (sp_route_reads_body). 0 until the request's headers are complete,
+   * and 0 is "read it". */
+  uint8_t body_pass;
   /* F-GPU-4: outstanding request-body bytes of a STREAMED request (early
    * backend connect forwarded the headers before the body finished arriving).
    * While >0, client reads are raw-relayed to rfd[0] — they are BODY, not a
