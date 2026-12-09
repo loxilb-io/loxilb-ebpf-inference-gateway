@@ -46,4 +46,9 @@ enum sp_hostless {
 int sp_route_hostless(const proxy_map_ent_t *ent, const char *model,
                       proxy_epval_t **pool);
 
+/* Whether a request body on this listener is read before it is relayed:
+ * 1 when a pool of the listener routes, checks or balances by what the
+ * body holds, 0 when none does and the body is passed as it came. */
+int sp_route_reads_body(const proxy_map_ent_t *ent);
+
 #endif /* __SOCKPROXY_ROUTING_H__ */

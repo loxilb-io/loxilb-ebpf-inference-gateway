@@ -47,7 +47,8 @@ jobs:
           gcc -Wall -Wextra -g -fsanitize=address,undefined -fno-omit-frame-pointer \
             -o /tmp/test_model_routing_sanitized common/test_model_routing.c \
             common/sockproxy_routing.c common/sockproxy_pool.c common/sockproxy_qsbr.c \
-            common/sockproxy_fc.c common/log.c -Icommon -lpthread
+            common/sockproxy_fc.c common/sockproxy_radix_route.c common/sockproxy_radix.c \
+            common/sockproxy_radix_scan.c common/log.c -Icommon -lpthread
           ASAN_OPTIONS=detect_leaks=1 /tmp/test_model_routing_sanitized
           make -C common test_route_hostless
 

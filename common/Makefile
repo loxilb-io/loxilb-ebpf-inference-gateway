@@ -1227,8 +1227,8 @@ test_route_hostless:
 	python3 test_route_hostless.py
 	python3 test_route_hostless.py --mutations
 
-test_model_routing: test_model_routing.c sockproxy_routing.c sockproxy_routing.h sockproxy_internal.h sockproxy_pool.c sockproxy_qsbr.c sockproxy_fc.c
-	$(CC) -Wall -Wextra -o $@ test_model_routing.c sockproxy_routing.c sockproxy_pool.c sockproxy_qsbr.c sockproxy_fc.c log.c -I. -lpthread
+test_model_routing: test_model_routing.c sockproxy_routing.c sockproxy_routing.h sockproxy_internal.h sockproxy_pool.c sockproxy_qsbr.c sockproxy_fc.c sockproxy_radix_cfg.h sockproxy_radix_route.c sockproxy_radix.c sockproxy_radix_scan.c
+	$(CC) -Wall -Wextra -o $@ test_model_routing.c sockproxy_routing.c sockproxy_pool.c sockproxy_qsbr.c sockproxy_fc.c sockproxy_radix_route.c sockproxy_radix.c sockproxy_radix_scan.c log.c -I. -lpthread
 
 # Conversation stickiness may not cross model pools on one VIP:port -- the
 # (pool, endpoint-in-pool) identity rule for ent->val.conv_map. Header-only.

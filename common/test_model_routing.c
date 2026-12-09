@@ -8,6 +8,7 @@
 #include "uthash.h"
 #include "sockproxy_internal.h"
 #include "sockproxy_routing.h"
+#include "sockproxy_radix_cfg.h"
 
 static void
 add_pool(proxy_map_ent_t *service, proxy_epval_t *pool, const char *key,
@@ -366,9 +367,150 @@ test_host_case_folding(void)
   del_pool(&service, &lower);
 }
 
+/* A listener reads a request body only where a pool of it routes, checks
+ * or balances by what the body holds. Every row is printed, so a run shows
+ * each listener the rule gets wrong, not only the first. */
+static int body_fail;
+
+static void
+body_row(const char *name, const proxy_map_ent_t *ent, int want)
+{
+  int got = sp_route_reads_body(ent);
+
+  printf("%s reads_body %-52s want %d got %d\n",
+         got == want ? "ok  " : "FAIL", name, want, got);
+  if (got != want)
+    body_fail++;
+}
+
+/* One plain pool beside a pool that has the named reader. */
+static void
+body_reader_row(const char *name, void (*set)(proxy_epval_t *))
+{
+  proxy_map_ent_t l = {0};
+  proxy_epval_t plain, reader;
+
+  add_pool(&l, &plain, "app.example|/a", 1601);
+  add_pool(&l, &reader, "app.example|/b", 1602);
+  set(&reader);
+  body_row(name, &l, 1);
+  HASH_CLEAR(hh, l.val.ephash);
+  assert(sp_pool_index_publish(&l) == 0);
+}
+
+static void set_ai_gw(proxy_epval_t *p)   { p->ai_gw_mode = 1; }
+static void set_pd(proxy_epval_t *p)      { p->pd_disagg_enabled = 1; }
+static void set_mcp(proxy_epval_t *p)     { p->mcp_stateless = 1; }
+static void set_epp(proxy_epval_t *p)     { p->epp_mode = 1; }
+static void set_kv(proxy_epval_t *p)      { p->kv_exact_mode = 3; }
+static void set_session(proxy_epval_t *p) { p->session_header_enabled = 1; }
+static void set_chwbl(proxy_epval_t *p)   { p->select = PROXY_SEL_CHWBL; }
+static void set_gpu(proxy_epval_t *p)     { p->select = PROXY_SEL_GPU_AWARE; }
+static void set_wrrh(proxy_epval_t *p)    { p->select = PROXY_SEL_WRR_HASH; }
+
+/* Prefix routing switched on and off on one pool through the rule's own
+ * writer: the object stays when it is off, and the listener passes the
+ * body again. */
+static void
+body_radix_rows(void)
+{
+  proxy_map_ent_t l = {0};
+  proxy_epval_t plain, r;
+  proxy_arg_t arg;
+
+  memset(&arg, 0, sizeof(arg));
+  add_pool(&l, &plain, "app.example|/a", 1641);
+  add_pool(&l, &r, "app.example|/b", 1642);
+  arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_OFF;
+  assert(sp_radix_apply(&r, &arg) == SP_RADIX_NONE);
+  body_row("plain pool and a pool, prefix routing off", &l, 0);
+  arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_RADIX;
+  assert(sp_radix_apply(&r, &arg) == SP_RADIX_CREATED);
+  body_row("the same pool, prefix routing switched on", &l, 1);
+  arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_OFF;
+  assert(sp_radix_apply(&r, &arg) == SP_RADIX_DISABLED && r.radix != NULL);
+  body_row("the same pool, prefix routing switched off", &l, 0);
+  radix_pool_free(r.radix);
+  r.radix = NULL;
+  HASH_CLEAR(hh, l.val.ephash);
+  assert(sp_pool_index_publish(&l) == 0);
+}
+
+static void
+test_listener_reads_body(void)
+{
+  static const int by_address[] = { PROXY_SEL_RR, PROXY_SEL_HASH, PROXY_SEL_N2,
+                                    PROXY_SEL_STICKY, PROXY_SEL_WRR };
+  proxy_map_ent_t empty = {0}, one = {0}, three = {0}, mixed = {0};
+  proxy_map_ent_t hostmodel = {0}, pipe = {0}, policy = {0}, sel = {0};
+  proxy_epval_t p1, p2, p3, p4, p5, m1, m2, pp, pl, ps;
+
+  /* No pool is known: nothing says the body may pass unread. */
+  body_row("no pool", &empty, 1);
+
+  /* Plain rules: host only, host and path, any number of them. */
+  add_pool(&one, &p1, "app.example", 1611);
+  body_row("one plain pool, host only", &one, 0);
+  add_pool(&three, &p2, "app.example|/a", 1612);
+  add_pool(&three, &p3, "app.example|/b", 1613);
+  add_pool(&three, &p4, "other.example", 1614);
+  body_row("three plain pools, host and path", &three, 0);
+  for (size_t i = 0; i < sizeof(by_address) / sizeof(by_address[0]); i++) {
+    char name[64];
+
+    add_pool(&sel, &ps, "app.example", 1615);
+    ps.select = by_address[i];
+    snprintf(name, sizeof(name), "one plain pool, select %d", by_address[i]);
+    body_row(name, &sel, 0);
+    del_pool(&sel, &ps);
+  }
+
+  /* A pool that names a model, with a path and without one. */
+  add_pool(&mixed, &p5, "app.example|/a", 1621);
+  add_pool(&mixed, &m1, "app.example|/v1|model-a", 1622);
+  body_row("plain pool and a path|model pool", &mixed, 1);
+  /* The rule follows the listener's pools: the model rule is deleted. */
+  del_pool(&mixed, &m1);
+  body_row("the same listener after the model pool is deleted", &mixed, 0);
+  del_pool(&mixed, &p5);
+  add_pool(&hostmodel, &m2, "app.example||model-a", 1623);
+  body_row("one host||model pool", &hostmodel, 1);
+  del_pool(&hostmodel, &m2);
+
+  /* A path that holds '|' reads as a pool with a model (the key's third
+   * field): such a listener keeps reading the body, as it does today. */
+  add_pool(&pipe, &pp, "app.example|/a|b", 1624);
+  body_row("plain pool whose path holds '|'", &pipe, 1);
+  del_pool(&pipe, &pp);
+
+  /* Every other reader of the body, one at a time beside a plain pool. */
+  body_reader_row("plain pool and an AI-gateway pool", set_ai_gw);
+  body_reader_row("plain pool and a P/D pool", set_pd);
+  body_reader_row("plain pool and an MCP pool", set_mcp);
+  body_reader_row("plain pool and an EPP pool", set_epp);
+  body_reader_row("plain pool and a KV-exact pool", set_kv);
+  body_radix_rows();
+  body_reader_row("plain pool and a session-header pool", set_session);
+  body_reader_row("plain pool and a select CHWBL pool", set_chwbl);
+  body_reader_row("plain pool and a select GPU-aware pool", set_gpu);
+  body_reader_row("plain pool and a select WRR-hash pool", set_wrrh);
+
+  /* A listener with an L7 policy is left as it is. */
+  add_pool(&policy, &pl, "app.example", 1631);
+  policy.has_l7_policy = 1;
+  body_row("one plain pool under an L7 policy", &policy, 1);
+  del_pool(&policy, &pl);
+
+  HASH_CLEAR(hh, one.val.ephash);
+  assert(sp_pool_index_publish(&one) == 0);
+  HASH_CLEAR(hh, three.val.ephash);
+  assert(sp_pool_index_publish(&three) == 0);
+}
+
 int
 main(void)
 {
+  test_listener_reads_body();
   test_hostless_route();
   test_exact_path_does_not_match_children();
   test_wildcard_exact_and_root_are_exact();
@@ -383,6 +525,10 @@ main(void)
   test_wildcard_host_precedence();
   test_wildcard_host_path_and_model();
   test_host_case_folding();
+  if (body_fail) {
+    printf("test_model_routing: %d reads_body rows FAIL\n", body_fail);
+    return 1;
+  }
   puts("test_model_routing: ALL PASS");
   return 0;
 }
