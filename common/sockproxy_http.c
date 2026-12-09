@@ -3489,9 +3489,8 @@ static void sp_fc_warm_returning(proxy_epval_t *tepval, const proxy_ent_t *old_e
 static int sp_fc_wake(int fd, uint64_t gen);
 
 /* Drop a listener node that was never put on the proxy list, with the TLS
- * contexts built for it. The rule's proxy_arg is detached first and stays with
- * the caller: a frontend context that verifies clients holds it as ex_data,
- * and that slot's free callback would release it with the context. */
+ * contexts built for it. The rule's proxy_arg stays with the caller: no
+ * context holds it. */
 static void
 proxy_add_entry_abort(proxy_map_ent_t *node, void *ssl_ctx, void *ssl_epctx)
 {
@@ -3499,36 +3498,27 @@ proxy_add_entry_abort(proxy_map_ent_t *node, void *ssl_ctx, void *ssl_epctx)
     SSL_CTX_free(ssl_epctx);
   }
   if (ssl_ctx) {
-#ifdef HAVE_MTLS
-    if (g_ssl_ctx_proxy_arg_index >= 0) {
-      SSL_CTX_set_ex_data((SSL_CTX *)ssl_ctx, g_ssl_ctx_proxy_arg_index, NULL);
-    }
-#endif
     SSL_CTX_free(ssl_ctx);
   }
   free(node);
 }
 
-/* Free a frontend context that is not in service. The rule's proxy_arg is
- * detached first, as in proxy_add_entry_abort(). */
+/* Give up the listener's reference to a frontend context that is out of
+ * service. A handshake that still holds the context keeps it, and with it
+ * the client check it was built with (mtls_fe_policy_t), until it ends. */
 static void
 proxy_frontend_ctx_drop(void *ssl_ctx)
 {
   if (!ssl_ctx) {
     return;
   }
-#ifdef HAVE_MTLS
-  if (g_ssl_ctx_proxy_arg_index >= 0) {
-    SSL_CTX_set_ex_data((SSL_CTX *)ssl_ctx, g_ssl_ctx_proxy_arg_index, NULL);
-  }
-#endif
   SSL_CTX_free(ssl_ctx);
 }
 
 /* Build the frontend TLS context of a listener from the rule's arguments:
  * the certificate, the SNI callback and, when the rule asks for it, client
- * certificate verification (which stores arg in the context). NULL when any
- * part cannot be set up; the reason is logged. */
+ * certificate verification (the context keeps its own copy of the name
+ * check). NULL when any part cannot be set up; the reason is logged. */
 static void *
 proxy_frontend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
 {
@@ -3577,8 +3567,8 @@ proxy_frontend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
 #ifdef HAVE_PROXY_EXTRA_DEBUG
     log_debug("[mTLS] Frontend mTLS configured successfully for %s",
               strcmp(arg->host_url, "") ? arg->host_url : "(default)");
-    log_debug("[mTLS] Stored proxy_arg=%p in SSL_CTX=%p with index=%d",
-              (void*)arg, (void*)ssl_ctx, g_ssl_ctx_proxy_arg_index);
+    log_debug("[mTLS] Stored the frontend policy in SSL_CTX=%p with index=%d",
+              (void*)ssl_ctx, g_ssl_ctx_fe_policy_index);
 #endif
   }
 #endif
@@ -3613,14 +3603,15 @@ proxy_backend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
 /* ---- a listener kept without rules gets a rule again -----------------------
  *
  * Deleting the last pool of a listener keeps the listener (it answers 503) and
- * frees the rule's proxy_arg, which the frontend context held for client
- * certificate verification. The rule that comes back, the same one after an
- * endpoint change or another one on the address, brings its own arguments:
- * the listener takes them, and with them a frontend and a backend context
- * built from them. The contexts left over from the deleted rule are not
- * reconfigured: the frontend one verifies nothing any more (its arguments are
- * gone) or verifies what the deleted rule asked for, and the backend one
- * offers the endpoints the protocol and the certificate of the deleted rule.
+ * frees the rule's proxy_arg. The frontend context keeps its own copy of the
+ * client check (mtls_fe_policy_t), so the kept listener still verifies client
+ * certificates as the deleted rule asked. The rule that comes back, the same
+ * one after an endpoint change or another one on the address, brings its own
+ * arguments: the listener takes them, and with them a frontend and a backend
+ * context built from them. The contexts left over from the deleted rule are
+ * not reconfigured: the frontend one verifies what the deleted rule asked
+ * for, and the backend one offers the endpoints the protocol and the
+ * certificate of the deleted rule.
  *
  * The accept path reads val.ssl_ctx without PROXY_LOCK, so the context taken
  * out of service is not freed here. It is kept until the listener is revived
@@ -7752,6 +7743,9 @@ proxy_pdestroy(void *priv)
         SSL_CTX_free(ent->val.ssl_ctx);
       if (ent->val.ssl_ctx_retired)
         SSL_CTX_free(ent->val.ssl_ctx_retired);
+      /* No context holds the rule's arguments; they go with the listener. */
+      free(ent->arg_ptr);
+      ent->arg_ptr = NULL;
       if (ent->val.ssl_epctx)
         SSL_CTX_free(ent->val.ssl_epctx);
       while (ent->val.ssl_epctx_retired) {
@@ -9660,15 +9654,15 @@ proxy_tls_hs_deadline_pass(const proxy_map_ent_t *listener, proxy_fd_ent_t *pfe,
  * Returns 0 on success (CN valid), -1 on validation failure.
  *
  * Implementation: Uses mtls_match_cn_pattern() from sockproxy_mtls.c which provides
- * fnmatch-based wildcard support (*.example.com). CN pattern is retrieved from SSL_CTX
- * ex_data where it was stored during proxy_add_entry().
+ * fnmatch-based wildcard support (*.example.com). The pattern is the one the
+ * connection's SSL_CTX owns (mtls_fe_policy_t), stored by mtls_configure_frontend().
  */
 static int
 mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
 {
   X509 *peer_cert = NULL;
   SSL_CTX *ssl_ctx = NULL;
-  proxy_arg_t *arg = NULL;
+  const mtls_fe_policy_t *policy = NULL;
 
   (void)tepval;  // Unused parameter - kept for API compatibility
 
@@ -9692,16 +9686,13 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
     return -1;
   }
 
-  // Retrieve proxy_arg_t from SSL_CTX ex_data (stored during proxy_add_entry)
-  // Note: g_ssl_ctx_proxy_arg_index is defined/initialized in sockproxy_mtls.c
+  // The policy the context owns (g_ssl_ctx_fe_policy_index, sockproxy_mtls.c)
   log_debug("[mTLS] Retrieving config for fd=%d: ssl=%p ctx=%p index=%d",
-            pfe->fd, (void*)ssl, (void*)ssl_ctx, g_ssl_ctx_proxy_arg_index);
+            pfe->fd, (void*)ssl, (void*)ssl_ctx, g_ssl_ctx_fe_policy_index);
 
-  arg = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_proxy_arg_index);
+  policy = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_fe_policy_index);
 
-  log_debug("[mTLS] Retrieved proxy_arg=%p for fd=%d", (void*)arg, pfe->fd);
-
-  if (!arg) {
+  if (!policy) {
     // No mTLS config stored - accept connection
     log_debug("[mTLS] No mTLS config in SSL_CTX for fd=%d, accepting", pfe->fd);
     X509_free(peer_cert);
@@ -9709,10 +9700,10 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
   }
 
   log_debug("[mTLS] Retrieved config for fd=%d: require_client_cn=%d pattern='%s'",
-            pfe->fd, arg->require_client_cn, arg->client_cn_pattern);
+            pfe->fd, policy->require_client_cn, policy->client_cn_pattern);
 
   // Check if CN pattern matching is required
-  if (!arg->require_client_cn || arg->client_cn_pattern[0] == '\0') {
+  if (!policy->require_client_cn || policy->client_cn_pattern[0] == '\0') {
     // CN pattern matching not required
     log_debug("[mTLS] CN pattern matching not required for fd=%d", pfe->fd);
     X509_free(peer_cert);
@@ -9720,14 +9711,14 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
   }
 
   // Validate CN against pattern using sockproxy_mtls.c function
-  if (!mtls_match_cn_pattern(peer_cert, arg->client_cn_pattern)) {
+  if (!mtls_match_cn_pattern(peer_cert, policy->client_cn_pattern)) {
     char cn_buf[256] = {0};
     X509_NAME *subject = X509_get_subject_name(peer_cert);
     if (subject) {
       X509_NAME_get_text_by_NID(subject, NID_commonName, cn_buf, sizeof(cn_buf));
     }
     log_error("[mTLS] REJECT fd=%d: CN='%s' does not match pattern='%s'",
-              pfe->fd, cn_buf, arg->client_cn_pattern);
+              pfe->fd, cn_buf, policy->client_cn_pattern);
     X509_free(peer_cert);
     atomic_fetch_add(&global_stats.mtls_frontend_verify_failures, 1);
     return -1;

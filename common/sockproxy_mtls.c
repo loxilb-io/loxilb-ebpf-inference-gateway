@@ -62,9 +62,9 @@ typedef struct mtls_rate_limit {
 static mtls_rate_limit_t *g_mtls_rate_limits = NULL;
 static pthread_rwlock_t g_mtls_rate_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-// OpenSSL ex_data index for storing proxy_arg_t pointer in SSL_CTX
-// Non-static so sockproxy.c can use it for post-handshake CN validation
-int g_ssl_ctx_proxy_arg_index = -1;
+// OpenSSL ex_data index of the mtls_fe_policy_t a frontend SSL_CTX owns.
+// Non-static: the SNI callback and the post-handshake CN check read it too.
+int g_ssl_ctx_fe_policy_index = -1;
 
 // OpenSSL ex_data index for storing a per-connection mtls_ssl_conn_state_t snapshot.
 // The snapshot is allocated by sni_servername_callback() and freed automatically by
@@ -107,19 +107,14 @@ static void mtls_ssl_conn_state_cleanup(void *parent, void *ptr, CRYPTO_EX_DATA 
 }
 
 /**
- * mtls_proxy_arg_cleanup - Cleanup callback for SSL_CTX ex_data
- * @parent: Parent object (SSL_CTX)
- * @ptr: Pointer to proxy_arg_t to cleanup
- * @ad: CRYPTO_EX_DATA structure
- * @idx: Index of the ex_data
- * @argl: Long argument (unused)
- * @argp: Pointer argument (unused)
- * 
- * This callback is invoked by OpenSSL when SSL_CTX is destroyed.
- * It's responsible for freeing the proxy_arg_t that was allocated on the heap.
+ * mtls_fe_policy_cleanup - free the mtls_fe_policy_t of a frontend SSL_CTX
+ *
+ * Called by OpenSSL when the context is freed, that is once its last
+ * reference goes: the listener's and those of the connections built on it.
+ * The rule's proxy_arg_t is never stored in the context; its owner frees it.
  */
-static void mtls_proxy_arg_cleanup(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
-                                    int idx, long argl, void *argp)
+static void mtls_fe_policy_cleanup(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+                                   int idx, long argl, void *argp)
 {
     (void)parent;
     (void)ad;
@@ -127,13 +122,7 @@ static void mtls_proxy_arg_cleanup(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
     (void)argl;
     (void)argp;
 
-    if (ptr) {
-        proxy_arg_t *arg = (proxy_arg_t *)ptr;
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-        log_debug("[mTLS] Cleanup: freeing proxy_arg_t at %p", ptr);
-#endif
-        free(arg);
-    }
+    free(ptr);
 }
 
 /**
@@ -387,7 +376,7 @@ static int mtls_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ct
 {
     SSL *ssl;
     SSL_CTX *ssl_ctx;
-    proxy_arg_t *arg;
+    const mtls_fe_policy_t *policy;
     X509 *cert;
     int depth;
     int err;
@@ -408,24 +397,23 @@ static int mtls_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ct
 
     // Get the mTLS config for this connection.
     //
-    // Primary path: SSL_CTX ex_data (set by mtls_configure_frontend on rule setup).
+    // Primary path: the policy the listener's SSL_CTX owns (mtls_configure_frontend).
     // Fallback path: per-connection snapshot in SSL ex_data (set by sni_servername_callback
     //   BEFORE calling SSL_set_SSL_CTX, which discards the SSL_CTX-level ex_data).
     //
-    // The snapshot is a heap-allocated mtls_ssl_conn_state_t (NOT proxy_arg_t) that is
-    // owned by the SSL connection and freed via mtls_ssl_conn_state_cleanup when the
-    // connection is destroyed.  This design prevents the use-after-free that would occur
-    // if we stored a raw proxy_arg_t* while a concurrent rule deletion freed that pointer.
-    arg = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_proxy_arg_index);
+    // Both are owned copies: the context's lives as long as the context, which
+    // this connection holds a reference to, and the snapshot as long as the
+    // connection. Neither is the rule's proxy_arg_t, which a rule deletion frees.
+    policy = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_fe_policy_index);
 
     // CN-check fields resolved from whichever source we have
     uint8_t     require_cn = 0;
     const char *cn_pattern = NULL;
 
-    if (arg) {
+    if (policy) {
         // Normal path: no SNI context switch
-        require_cn = arg->require_client_cn;
-        cn_pattern = arg->client_cn_pattern;
+        require_cn = policy->require_client_cn;
+        cn_pattern = policy->client_cn_pattern;
     } else if (g_ssl_proxy_arg_index >= 0) {
         // SNI fallback: use the owned per-connection snapshot
         mtls_ssl_conn_state_t *conn_state =
@@ -608,17 +596,18 @@ int mtls_configure_frontend(SSL_CTX *ctx, proxy_arg_t *arg)
 {
     int verify_mode;
     STACK_OF(X509_NAME) *ca_list;
+    mtls_fe_policy_t *policy;
 
     if (!ctx || !arg) {
         return -EINVAL;
     }
 
     // Initialize ex_data index if needed
-    if (g_ssl_ctx_proxy_arg_index < 0) {
-        // Register with cleanup callback to auto-free proxy_arg when SSL_CTX is destroyed
-        g_ssl_ctx_proxy_arg_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, 
-                                                              mtls_proxy_arg_cleanup);
-        if (g_ssl_ctx_proxy_arg_index < 0) {
+    if (g_ssl_ctx_fe_policy_index < 0) {
+        // The context frees its policy copy when it goes
+        g_ssl_ctx_fe_policy_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL,
+                                                              mtls_fe_policy_cleanup);
+        if (g_ssl_ctx_fe_policy_index < 0) {
             log_error("[mTLS] Failed to allocate SSL_CTX ex_data index");
             return -ENOMEM;
         }
@@ -636,9 +625,20 @@ int mtls_configure_frontend(SSL_CTX *ctx, proxy_arg_t *arg)
         }
     }
 
-    // Store proxy_arg in SSL_CTX for use in verification callback
-    if (SSL_CTX_set_ex_data(ctx, g_ssl_ctx_proxy_arg_index, arg) != 1) {
-        log_error("[mTLS] Failed to set proxy_arg in SSL_CTX");
+    // The context keeps its own copy of the name check: the rule's proxy_arg_t
+    // can be freed while the context is still in use by a handshake.
+    policy = calloc(1, sizeof(*policy));
+    if (!policy) {
+        log_error("[mTLS] Failed to allocate the frontend policy");
+        return -ENOMEM;
+    }
+    policy->require_client_cn = arg->require_client_cn;
+    memcpy(policy->client_cn_pattern, arg->client_cn_pattern,
+           sizeof(policy->client_cn_pattern));
+    policy->client_cn_pattern[sizeof(policy->client_cn_pattern) - 1] = '\0';
+    if (SSL_CTX_set_ex_data(ctx, g_ssl_ctx_fe_policy_index, policy) != 1) {
+        log_error("[mTLS] Failed to set the frontend policy in SSL_CTX");
+        free(policy);
         return -EINVAL;
     }
 

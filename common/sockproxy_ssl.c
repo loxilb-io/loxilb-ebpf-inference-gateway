@@ -626,16 +626,16 @@ sni_servername_callback(SSL *ssl, int *ad, void *arg)
   X509_STORE *store = NULL;
   STACK_OF(X509_NAME) *ca_names = NULL;
   if (listener && (verify_mode & SSL_VERIFY_PEER)) {
-    if (g_ssl_proxy_arg_index < 0 || g_ssl_ctx_proxy_arg_index < 0) {
+    if (g_ssl_proxy_arg_index < 0 || g_ssl_ctx_fe_policy_index < 0) {
       goto out;
     }
     // Keep the original listener policy across repeated SNI callbacks.
     // OpenSSL 3.0.2 cannot read the per-SSL verification store back.
     mtls_ssl_conn_state_t *state = SSL_get_ex_data(ssl, g_ssl_proxy_arg_index);
     if (!state) {
-      const proxy_arg_t *mtls_arg = SSL_CTX_get_ex_data(listener, g_ssl_ctx_proxy_arg_index);
+      const mtls_fe_policy_t *policy = SSL_CTX_get_ex_data(listener, g_ssl_ctx_fe_policy_index);
       X509_STORE *listener_store = SSL_CTX_get_cert_store(listener);
-      if (!mtls_arg || !listener_store) {
+      if (!policy || !listener_store) {
         goto out;
       }
       state = calloc(1, sizeof(*state));
@@ -647,8 +647,8 @@ sni_servername_callback(SSL *ssl, int *ad, void *arg)
         goto out;
       }
       state->verify_store = listener_store;
-      state->require_client_cn = mtls_arg->require_client_cn;
-      memcpy(state->client_cn_pattern, mtls_arg->client_cn_pattern,
+      state->require_client_cn = policy->require_client_cn;
+      memcpy(state->client_cn_pattern, policy->client_cn_pattern,
              sizeof(state->client_cn_pattern));
       if (SSL_set_ex_data(ssl, g_ssl_proxy_arg_index, state) != 1) {
         X509_STORE_free(state->verify_store);
