@@ -288,6 +288,9 @@ jobs:
       - name: What the backend leg accepts from an endpoint, and what it presents
         run: make -C common test_betls
 
+      - name: When a listener's client CA or CRL file is not the one its context read (ASan + UBSan)
+        run: make -C common test_fetls
+
       - name: Whether a keep-alive request may ride the backend leg its predecessor used
         run: make -C common test_ka
 
