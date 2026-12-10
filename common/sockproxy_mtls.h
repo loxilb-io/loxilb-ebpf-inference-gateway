@@ -22,7 +22,11 @@
  *   0 (disabled): No client cert verification
  *   1 (optional): Accept connections with or without client cert
  *   2 (required): Reject connections without valid client cert
- * 
+ *
+ * Call it once, on a context no connection uses yet: handshakes read the
+ * policy it stores without a lock. The context keeps a copy of the name
+ * check, never @arg itself, so the caller may free @arg at any time.
+ *
  * Returns: 0 on success, negative error code on failure
  */
 int mtls_configure_frontend(SSL_CTX *ctx, proxy_arg_t *arg);
@@ -61,6 +65,17 @@ int mtls_backend_set_identity(SSL *ssl, uint32_t epip);
 void mtls_backend_installed(const proxy_arg_t *arg, struct betls_installed *out);
 
 /**
+ * mtls_frontend_installed - what a frontend context built from @arg verifies
+ * @arg: the rule
+ * @out: the client certificate policy and the identity of the CA and CRL
+ *       files behind it; all zero when the rule verifies no client
+ *
+ * Call it before the context is built: a file replaced in between is then
+ * seen as a change the next time.
+ */
+void mtls_frontend_installed(const proxy_arg_t *arg, struct fetls_installed *out);
+
+/**
  * mtls_match_cn_pattern - Match certificate CN against pattern
  * @cert: X509 certificate
  * @pattern: Pattern to match (supports wildcards like "*.example.com")
@@ -70,20 +85,33 @@ void mtls_backend_installed(const proxy_arg_t *arg, struct betls_installed *out)
 int mtls_match_cn_pattern(X509 *cert, const char *pattern);
 
 /**
- * g_ssl_ctx_proxy_arg_index - OpenSSL ex_data index for proxy_arg_t storage
- * Used by both sockproxy_mtls.c and sockproxy.c to store/retrieve mTLS config
+ * mtls_fe_policy_t - the client name check of a frontend context.
+ *
+ * Owned by the context: mtls_configure_frontend() stores a copy of the rule's
+ * values in the context's ex_data at g_ssl_ctx_fe_policy_index, and OpenSSL
+ * frees it with the context. A handshake that holds the context reads what
+ * the context was built with, whatever happens to the rule afterwards.
  */
-extern int g_ssl_ctx_proxy_arg_index;
+typedef struct {
+    uint8_t require_client_cn;
+    char    client_cn_pattern[256];
+} mtls_fe_policy_t;
+
+/**
+ * g_ssl_ctx_fe_policy_index - SSL_CTX ex_data index of a frontend context's
+ * mtls_fe_policy_t. Read by the verify, SNI and post-handshake CN checks.
+ */
+extern int g_ssl_ctx_fe_policy_index;
 
 /**
  * mtls_ssl_conn_state_t - Per-SSL-connection mTLS configuration snapshot.
  *
  * This struct is allocated in sni_servername_callback() as an OWNED copy of the
- * mTLS fields from proxy_arg_t that mtls_client_verify_callback() needs.
+ * listener context's mtls_fe_policy_t, which mtls_client_verify_callback() needs.
  *
  * Motivation: the SNI callback calls SSL_set_SSL_CTX() to swap in a per-hostname
- * SSL_CTX. That new SSL_CTX has no proxy_arg stored in its ex_data (it was stored
- * on the original SSL_CTX). The connection owns a copy of the CN policy
+ * SSL_CTX. That new SSL_CTX has no policy in its ex_data (it is stored on the
+ * listener's SSL_CTX). The connection owns a copy of the CN policy
  * and a reference to the listener verification store. Both survive context
  * switches and repeated SNI callbacks. SSL_free() invokes the registered
  * cleanup callback for g_ssl_proxy_arg_index.
@@ -94,8 +122,8 @@ extern int g_ssl_ctx_proxy_arg_index;
  */
 typedef struct {
     X509_STORE *verify_store;        /* owned reference to the listener CA and CRL store */
-    uint8_t require_client_cn;       /* copy of proxy_arg_t::require_client_cn  */
-    char    client_cn_pattern[256];  /* copy of proxy_arg_t::client_cn_pattern  */
+    uint8_t require_client_cn;       /* copy of mtls_fe_policy_t::require_client_cn */
+    char    client_cn_pattern[256];  /* copy of mtls_fe_policy_t::client_cn_pattern */
 } mtls_ssl_conn_state_t;
 
 /**

@@ -3495,9 +3495,10 @@ llb_add_map_elem(int tbl, void *k, void *v)
     struct proxy_arg *pv = NULL;  // Use pointer for heap allocation
 
     if (llb_nat_uses_proxy_only(nk, nv)) {
-      // CRITICAL: Allocate proxy_arg on HEAP to persist beyond function lifetime
-      // For mTLS: OpenSSL stores pointer in SSL_CTX ex_data and auto-frees via callback
-      // For non-mTLS: No pointer stored, but heap is safer for consistency
+      // CRITICAL: Allocate proxy_arg on HEAP to persist beyond function lifetime.
+      // A listener that the rule creates or takes over keeps it as arg_ptr and
+      // frees it when its last rule goes or the listener does. No TLS context
+      // holds it: a frontend context keeps its own copy of the client check.
       pv = calloc(1, sizeof(struct proxy_arg));
       if (!pv) {
         log_error("[Proxy] Failed to allocate proxy_arg");

@@ -3489,9 +3489,8 @@ static void sp_fc_warm_returning(proxy_epval_t *tepval, const proxy_ent_t *old_e
 static int sp_fc_wake(int fd, uint64_t gen);
 
 /* Drop a listener node that was never put on the proxy list, with the TLS
- * contexts built for it. The rule's proxy_arg is detached first and stays with
- * the caller: a frontend context that verifies clients holds it as ex_data,
- * and that slot's free callback would release it with the context. */
+ * contexts built for it. The rule's proxy_arg stays with the caller: no
+ * context holds it. */
 static void
 proxy_add_entry_abort(proxy_map_ent_t *node, void *ssl_ctx, void *ssl_epctx)
 {
@@ -3499,36 +3498,27 @@ proxy_add_entry_abort(proxy_map_ent_t *node, void *ssl_ctx, void *ssl_epctx)
     SSL_CTX_free(ssl_epctx);
   }
   if (ssl_ctx) {
-#ifdef HAVE_MTLS
-    if (g_ssl_ctx_proxy_arg_index >= 0) {
-      SSL_CTX_set_ex_data((SSL_CTX *)ssl_ctx, g_ssl_ctx_proxy_arg_index, NULL);
-    }
-#endif
     SSL_CTX_free(ssl_ctx);
   }
   free(node);
 }
 
-/* Free a frontend context that is not in service. The rule's proxy_arg is
- * detached first, as in proxy_add_entry_abort(). */
+/* Give up the listener's reference to a frontend context that is out of
+ * service. A handshake that still holds the context keeps it, and with it
+ * the client check it was built with (mtls_fe_policy_t), until it ends. */
 static void
 proxy_frontend_ctx_drop(void *ssl_ctx)
 {
   if (!ssl_ctx) {
     return;
   }
-#ifdef HAVE_MTLS
-  if (g_ssl_ctx_proxy_arg_index >= 0) {
-    SSL_CTX_set_ex_data((SSL_CTX *)ssl_ctx, g_ssl_ctx_proxy_arg_index, NULL);
-  }
-#endif
   SSL_CTX_free(ssl_ctx);
 }
 
 /* Build the frontend TLS context of a listener from the rule's arguments:
  * the certificate, the SNI callback and, when the rule asks for it, client
- * certificate verification (which stores arg in the context). NULL when any
- * part cannot be set up; the reason is logged. */
+ * certificate verification (the context keeps its own copy of the name
+ * check). NULL when any part cannot be set up; the reason is logged. */
 static void *
 proxy_frontend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
 {
@@ -3577,8 +3567,8 @@ proxy_frontend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
 #ifdef HAVE_PROXY_EXTRA_DEBUG
     log_debug("[mTLS] Frontend mTLS configured successfully for %s",
               strcmp(arg->host_url, "") ? arg->host_url : "(default)");
-    log_debug("[mTLS] Stored proxy_arg=%p in SSL_CTX=%p with index=%d",
-              (void*)arg, (void*)ssl_ctx, g_ssl_ctx_proxy_arg_index);
+    log_debug("[mTLS] Stored the frontend policy in SSL_CTX=%p with index=%d",
+              (void*)ssl_ctx, g_ssl_ctx_fe_policy_index);
 #endif
   }
 #endif
@@ -3610,25 +3600,70 @@ proxy_backend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
   return ssl_epctx;
 }
 
+/* ---- a frontend context taken out of service --------------------------------
+ *
+ * The accept path loads val.ssl_ctx without PROXY_LOCK, on the listener
+ * shard, and takes its own reference (SSL_new) before that shard's next
+ * quiescent point. So the listener gives up its reference to a context it
+ * replaced after a grace period (sockproxy_qsbr.h). A handshake that took a
+ * reference keeps the context, and the client check it was built with,
+ * until it ends. */
+struct proxy_fectx_reclaim {
+  sp_qsbr_work_t work;
+  void *ssl_ctx;
+};
+
+static void
+proxy_fectx_reclaim_run(sp_qsbr_work_t *w)
+{
+  struct proxy_fectx_reclaim *r = (struct proxy_fectx_reclaim *)w;
+
+  SSL_CTX_free(r->ssl_ctx);
+  free(r);
+}
+
+/* PROXY_LOCK held. Put nctx (NULL: the listener stops terminating TLS) in
+ * service and give up the context it replaces through r, allocated
+ * beforehand so that nothing here can fail. r is consumed: freed at once
+ * when there was no context to give up. */
+static void
+proxy_frontend_ctx_swap(proxy_map_ent_t *ent, void *nctx, struct proxy_fectx_reclaim *r)
+{
+  void *old = ent->val.ssl_ctx;
+
+  if (nctx) {
+    SSL_CTX_set_alpn_select_cb(nctx, alpn_select_callback, &ent->val.frontend_protocol_cap);
+    SSL_CTX_set_tlsext_servername_arg(nctx, &ent->val.frontend_protocol_cap);
+  }
+  __atomic_store_n(&ent->val.ssl_ctx, nctx, __ATOMIC_RELEASE);
+  if (!old) {
+    free(r);
+    return;
+  }
+  r->ssl_ctx = old;
+  sp_qsbr_defer(&r->work, proxy_fectx_reclaim_run);
+}
+
 /* ---- a listener kept without rules gets a rule again -----------------------
  *
  * Deleting the last pool of a listener keeps the listener (it answers 503) and
- * frees the rule's proxy_arg, which the frontend context held for client
- * certificate verification. The rule that comes back, the same one after an
- * endpoint change or another one on the address, brings its own arguments:
- * the listener takes them, and with them a frontend and a backend context
- * built from them. The contexts left over from the deleted rule are not
- * reconfigured: the frontend one verifies nothing any more (its arguments are
- * gone) or verifies what the deleted rule asked for, and the backend one
- * offers the endpoints the protocol and the certificate of the deleted rule.
+ * frees the rule's proxy_arg. The frontend context keeps its own copy of the
+ * client check (mtls_fe_policy_t), so the kept listener still verifies client
+ * certificates as the deleted rule asked. The rule that comes back, the same
+ * one after an endpoint change or another one on the address, brings its own
+ * arguments: the listener takes them, and with them a frontend and a backend
+ * context built from them. The contexts left over from the deleted rule are
+ * not reconfigured: the frontend one verifies what the deleted rule asked
+ * for, and the backend one offers the endpoints the protocol and the
+ * certificate of the deleted rule.
  *
- * The accept path reads val.ssl_ctx without PROXY_LOCK, so the context taken
- * out of service is not freed here. It is kept until the listener is revived
- * once more or goes: a reader that loaded it just before the swap still holds
- * a live one. The backend context goes on the retired list, as it does when a
- * policy is replaced. */
+ * The frontend context taken out of service is given up after a grace period
+ * (proxy_frontend_ctx_swap). The backend context goes on the retired list, as
+ * it does when a policy is replaced. */
 struct proxy_takeover {
   void *ssl_ctx;                      /* NULL: the rule does not terminate TLS */
+  struct fetls_installed fe_tls;      /* what ssl_ctx verifies clients with */
+  struct proxy_fectx_reclaim *fe_reclaim; /* gives up the frontend context in service */
   void *ssl_epctx;                    /* NULL: the rule does not re-encrypt */
   struct proxy_retired_ctx *retire;   /* holds the backend context in service */
 };
@@ -3637,6 +3672,7 @@ static void
 proxy_takeover_drop(struct proxy_takeover *t)
 {
   proxy_frontend_ctx_drop(t->ssl_ctx);
+  free(t->fe_reclaim);
   if (t->ssl_epctx) {
     SSL_CTX_free(t->ssl_epctx);
   }
@@ -3649,13 +3685,23 @@ static int
 proxy_takeover_prepare(proxy_map_ent_t *ent, proxy_arg_t *arg, struct proxy_takeover *t)
 {
   memset(t, 0, sizeof(*t));
+  if (ent->val.ssl_ctx) {
+    t->fe_reclaim = calloc(1, sizeof(*t->fe_reclaim));
+    if (!t->fe_reclaim) {
+      return -ENOMEM;
+    }
+  }
   if (ent->val.ssl_epctx) {
     t->retire = calloc(1, sizeof(*t->retire));
     if (!t->retire) {
+      proxy_takeover_drop(t);
       return -ENOMEM;
     }
   }
   if (arg->have_ssl) {
+#ifdef HAVE_MTLS
+    mtls_frontend_installed(arg, &t->fe_tls);
+#endif
     t->ssl_ctx = proxy_frontend_ctx_build(&ent->key, arg);
     if (t->ssl_ctx == NULL) {
       proxy_takeover_drop(t);
@@ -3700,14 +3746,12 @@ proxy_listener_revive(proxy_map_ent_t *ent, proxy_arg_t *arg, struct proxy_takeo
   /* Modern MCP has a protocol bridge; keep both leg capabilities explicit. */
   ent->val.backend_protocol_cap = arg->backend_protocol_cap;
   ent->val.frontend_protocol_cap = arg->mcp_stateless ? 2 : arg->backend_protocol_cap;
-  if (nctx) {
-    SSL_CTX_set_alpn_select_cb(nctx, alpn_select_callback, &ent->val.frontend_protocol_cap);
-    SSL_CTX_set_tlsext_servername_arg(nctx, &ent->val.frontend_protocol_cap);
+  proxy_frontend_ctx_swap(ent, nctx, t->fe_reclaim);
+  ent->val.fe_tls = t->fe_tls;
+  if (old) {
+    ent->val.fe_tls_gen++;
   }
-  __atomic_store_n(&ent->val.ssl_ctx, nctx, __ATOMIC_RELEASE);
   ent->val.have_ssl = arg->have_ssl;
-  proxy_frontend_ctx_drop(ent->val.ssl_ctx_retired);
-  ent->val.ssl_ctx_retired = old;
   ent->arg_ptr = arg;
   log_info("sockproxy : %s:%u rule %u takes over the kept listener: frontend TLS %s, "
            "client certificate mode %d, backend TLS %s",
@@ -3869,6 +3913,101 @@ proxy_listener_epctx_refresh(proxy_map_ent_t *ent, proxy_arg_t *arg)
            want.server_name);
   return 0;
 }
+
+/* ---- a client certificate file replaced under the same path -----------------
+ *
+ * A listener's client certificate policy is the one of the rule that created
+ * the listener or took it over (arg_ptr): every rule on the listener agrees
+ * with it. A rule update re-reads the files that policy names, never another
+ * rule's arguments, which would also bring that rule's default certificate
+ * and TLS versions. When the CA or the revocation list is not the file the
+ * context read, a context built from the same arguments replaces it.
+ * Connections already made, and handshakes under way, keep the context they
+ * started on. */
+struct proxy_fectx_refresh {
+  void *ssl_ctx;                         /* NULL: nothing to replace */
+  struct proxy_fectx_reclaim *reclaim;
+  struct fetls_installed want;
+};
+
+static void
+proxy_listener_fectx_abort(struct proxy_fectx_refresh *r)
+{
+  proxy_frontend_ctx_drop(r->ssl_ctx);
+  free(r->reclaim);
+  memset(r, 0, sizeof(*r));
+}
+
+/* PROXY_LOCK held. Build the replacement, if one is due, before anything of
+ * the listener is touched. Returns 0, -ENOMEM or PROXY_ADD_ETLS; on an error
+ * the listener goes on verifying as before. */
+static int
+proxy_listener_fectx_prepare(proxy_map_ent_t *ent, uint32_t rule_id,
+                             struct proxy_fectx_refresh *r)
+{
+  memset(r, 0, sizeof(*r));
+  if (!ent->val.ssl_ctx || !ent->arg_ptr) {
+    return 0;
+  }
+  mtls_frontend_installed(ent->arg_ptr, &r->want);
+  if (fetls_installed_same(&ent->val.fe_tls, &r->want)) {
+    return 0;
+  }
+  r->reclaim = calloc(1, sizeof(*r->reclaim));
+  if (!r->reclaim) {
+    return -ENOMEM;
+  }
+  r->ssl_ctx = proxy_frontend_ctx_build(&ent->key, ent->arg_ptr);
+  if (r->ssl_ctx == NULL) {
+    log_error("sockproxy : %s:%u rule %u client certificate policy not replaced: "
+              "context init failed, generation %u stays in service",
+              inet_ntoa(*(struct in_addr *)&ent->key.xip), ntohs(ent->key.xport),
+              rule_id, ent->val.fe_tls_gen);
+    proxy_listener_fectx_abort(r);
+    return PROXY_ADD_ETLS;
+  }
+  return 0;
+}
+
+/* PROXY_LOCK held. Put a prepared replacement in service; cannot fail. */
+static void
+proxy_listener_fectx_commit(proxy_map_ent_t *ent, uint32_t rule_id,
+                            struct proxy_fectx_refresh *r)
+{
+  if (!r->ssl_ctx) {
+    return;
+  }
+  proxy_frontend_ctx_swap(ent, r->ssl_ctx, r->reclaim);
+  ent->val.fe_tls = r->want;
+  ent->val.fe_tls_gen++;
+  log_info("sockproxy : %s:%u rule %u client certificate policy reloaded: generation %u "
+           "mode %u CA '%s' CRL %s",
+           inet_ntoa(*(struct in_addr *)&ent->key.xip), ntohs(ent->key.xport),
+           rule_id, ent->val.fe_tls_gen, r->want.mode, r->want.ca_path,
+           r->want.fp[FETLS_FP_CRL].ino ? "loaded" : "none");
+  memset(r, 0, sizeof(*r));
+}
+
+/* PROXY_LOCK held. Both legs' replacements are built before either is put in
+ * service: when one cannot be built, neither changes. */
+static int
+proxy_listener_tls_refresh(proxy_map_ent_t *ent, proxy_arg_t *arg)
+{
+  struct proxy_fectx_refresh fe;
+  int rc = proxy_listener_fectx_prepare(ent, arg->_id, &fe);
+
+  if (rc != 0) {
+    return rc;
+  }
+  /* Builds the backend context and puts it in service when it is due. */
+  rc = proxy_listener_epctx_refresh(ent, arg);
+  if (rc != 0) {
+    proxy_listener_fectx_abort(&fe);
+    return rc;
+  }
+  proxy_listener_fectx_commit(ent, arg->_id, &fe);
+  return 0;
+}
 #endif /* HAVE_MTLS */
 
 int
@@ -3893,6 +4032,37 @@ proxy_get_backend_tls_state(proxy_ent_t *key, struct proxy_betls_state *out)
     memcpy(out->ca_id, ent->val.be_tls.ca_id, sizeof(out->ca_id));
     memcpy(out->client_id, ent->val.be_tls.client_id, sizeof(out->client_id));
     memcpy(out->server_name, ent->val.be_tls.server_name, sizeof(out->server_name));
+    ret = 0;
+    break;
+  }
+  PROXY_UNLOCK();
+  return ret;
+}
+
+int
+proxy_get_frontend_tls_state(proxy_ent_t *key, struct proxy_fetls_state *out)
+{
+  proxy_map_ent_t *ent;
+  int ret = -ENOENT;
+
+  if (!key || !out) {
+    return -EINVAL;
+  }
+  memset(out, 0, sizeof(*out));
+  PROXY_LOCK();
+  for (ent = proxy_struct->head; ent; ent = ent->next) {
+    if (!cmp_proxy_ent(&ent->key, key)) {
+      continue;
+    }
+    const struct fetls_installed *in = &ent->val.fe_tls;
+
+    out->have_ssl = ent->val.ssl_ctx != NULL;
+    out->mode = in->mode;
+    out->require_cn = in->require_cn;
+    out->crl_loaded = in->fp[FETLS_FP_CRL].ino != 0;
+    out->generation = ent->val.fe_tls_gen;
+    memcpy(out->cn_pattern, in->cn_pattern, sizeof(out->cn_pattern));
+    memcpy(out->ca_path, in->ca_path, sizeof(out->ca_path));
     ret = 0;
     break;
   }
@@ -3998,10 +4168,12 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
         }
       }
 #ifdef HAVE_MTLS
-      /* Before anything of the listener is touched: a policy that cannot be
-       * built refuses the update and leaves the rule as it was. A takeover
-       * has built its backend context already. */
-      int tls_rc = revive ? 0 : proxy_listener_epctx_refresh(ent, arg);
+      /* Before anything of the listener is touched: a context that cannot
+       * be built, for the rule's backend TLS policy or for a client
+       * certificate file that changed, refuses the update and leaves the
+       * rule and the listener as they were. A takeover has built its
+       * contexts already. */
+      int tls_rc = revive ? 0 : proxy_listener_tls_refresh(ent, arg);
       if (tls_rc != 0) {
         PROXY_UNLOCK();
         return tls_rc;
@@ -4466,6 +4638,10 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
 #endif
 
   if (arg->have_ssl) {
+#ifdef HAVE_MTLS
+    /* Read before the context is: a file replaced in between is a change. */
+    mtls_frontend_installed(arg, &node->val.fe_tls);
+#endif
     ssl_ctx = proxy_frontend_ctx_build(&node->key, arg);
     if (ssl_ctx == NULL) {
       proxy_add_entry_abort(node, NULL, NULL);
@@ -7750,8 +7926,9 @@ proxy_pdestroy(void *priv)
               ntohs(ent->key.xport));
       if (ent->val.ssl_ctx)
         SSL_CTX_free(ent->val.ssl_ctx);
-      if (ent->val.ssl_ctx_retired)
-        SSL_CTX_free(ent->val.ssl_ctx_retired);
+      /* No context holds the rule's arguments; they go with the listener. */
+      free(ent->arg_ptr);
+      ent->arg_ptr = NULL;
       if (ent->val.ssl_epctx)
         SSL_CTX_free(ent->val.ssl_epctx);
       while (ent->val.ssl_epctx_retired) {
@@ -9660,15 +9837,15 @@ proxy_tls_hs_deadline_pass(const proxy_map_ent_t *listener, proxy_fd_ent_t *pfe,
  * Returns 0 on success (CN valid), -1 on validation failure.
  *
  * Implementation: Uses mtls_match_cn_pattern() from sockproxy_mtls.c which provides
- * fnmatch-based wildcard support (*.example.com). CN pattern is retrieved from SSL_CTX
- * ex_data where it was stored during proxy_add_entry().
+ * fnmatch-based wildcard support (*.example.com). The pattern is the one the
+ * connection's SSL_CTX owns (mtls_fe_policy_t), stored by mtls_configure_frontend().
  */
 static int
 mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
 {
   X509 *peer_cert = NULL;
   SSL_CTX *ssl_ctx = NULL;
-  proxy_arg_t *arg = NULL;
+  const mtls_fe_policy_t *policy = NULL;
 
   (void)tepval;  // Unused parameter - kept for API compatibility
 
@@ -9692,16 +9869,13 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
     return -1;
   }
 
-  // Retrieve proxy_arg_t from SSL_CTX ex_data (stored during proxy_add_entry)
-  // Note: g_ssl_ctx_proxy_arg_index is defined/initialized in sockproxy_mtls.c
+  // The policy the context owns (g_ssl_ctx_fe_policy_index, sockproxy_mtls.c)
   log_debug("[mTLS] Retrieving config for fd=%d: ssl=%p ctx=%p index=%d",
-            pfe->fd, (void*)ssl, (void*)ssl_ctx, g_ssl_ctx_proxy_arg_index);
+            pfe->fd, (void*)ssl, (void*)ssl_ctx, g_ssl_ctx_fe_policy_index);
 
-  arg = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_proxy_arg_index);
+  policy = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_fe_policy_index);
 
-  log_debug("[mTLS] Retrieved proxy_arg=%p for fd=%d", (void*)arg, pfe->fd);
-
-  if (!arg) {
+  if (!policy) {
     // No mTLS config stored - accept connection
     log_debug("[mTLS] No mTLS config in SSL_CTX for fd=%d, accepting", pfe->fd);
     X509_free(peer_cert);
@@ -9709,10 +9883,10 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
   }
 
   log_debug("[mTLS] Retrieved config for fd=%d: require_client_cn=%d pattern='%s'",
-            pfe->fd, arg->require_client_cn, arg->client_cn_pattern);
+            pfe->fd, policy->require_client_cn, policy->client_cn_pattern);
 
   // Check if CN pattern matching is required
-  if (!arg->require_client_cn || arg->client_cn_pattern[0] == '\0') {
+  if (!policy->require_client_cn || policy->client_cn_pattern[0] == '\0') {
     // CN pattern matching not required
     log_debug("[mTLS] CN pattern matching not required for fd=%d", pfe->fd);
     X509_free(peer_cert);
@@ -9720,14 +9894,14 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
   }
 
   // Validate CN against pattern using sockproxy_mtls.c function
-  if (!mtls_match_cn_pattern(peer_cert, arg->client_cn_pattern)) {
+  if (!mtls_match_cn_pattern(peer_cert, policy->client_cn_pattern)) {
     char cn_buf[256] = {0};
     X509_NAME *subject = X509_get_subject_name(peer_cert);
     if (subject) {
       X509_NAME_get_text_by_NID(subject, NID_commonName, cn_buf, sizeof(cn_buf));
     }
     log_error("[mTLS] REJECT fd=%d: CN='%s' does not match pattern='%s'",
-              pfe->fd, cn_buf, arg->client_cn_pattern);
+              pfe->fd, cn_buf, policy->client_cn_pattern);
     X509_free(peer_cert);
     atomic_fetch_add(&global_stats.mtls_frontend_verify_failures, 1);
     return -1;

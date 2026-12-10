@@ -24,6 +24,7 @@
 #include "sockproxy_qos.h"  /* Tier-1 byte-shaper config + bucket (proxy_map_ent members) */
 #include "sockproxy_l7trust.h"  /* trusted-proxy ranges + hop list (proxy_map_ent members) */
 #include "sockproxy_betls_state.h"  /* installed backend TLS policy (proxy_val members) */
+#include "sockproxy_fetls_state.h"  /* installed client certificate policy (proxy_val members) */
 #include "sockproxy_abandon.h"      /* unfinished-stream accounting + stalled-client policy */
 #include "sockproxy_obj_hint.h"     /* the objective a request asks for by header (proxy_fd_ent member) */
 #include "sockproxy_llmd.h"         /* the llm-d TTL a request asks for by header (proxy_fd_ent member) */
@@ -869,10 +870,14 @@ typedef struct proxy_val {
   int have_ssl;
   int have_epssl;
   int sched_free;
+  /* Replaced in place when a rule takes over a kept listener, or when a
+   * file the client certificate policy reads changes. Read it once per use;
+   * a context taken out of service is given up after a grace period
+   * (sockproxy_qsbr.h), so a reader that loaded it just before the swap
+   * still holds a live one. */
   void *ssl_ctx;
-  /* The frontend context a kept listener had before a rule took it over
-   * again: out of service, freed at the next takeover or with the listener. */
-  void *ssl_ctx_retired;
+  struct fetls_installed fe_tls;     /* what ssl_ctx verifies clients with */
+  uint32_t fe_tls_gen;               /* +1 on every replacement */
   /* Replaced in place when the rule's backend TLS policy changes. Read it
    * once per use with proxy_ent_epctx(); a context taken out of service
    * stays allocated on ssl_epctx_retired until the listener goes, so a
@@ -2685,6 +2690,18 @@ struct proxy_betls_state {
 };
 /* Returns 0 and fills *out, or -ENOENT when no listener has this key. */
 int proxy_get_backend_tls_state(struct proxy_ent *key, struct proxy_betls_state *out);
+/* The client certificate policy a listener has installed, for reporting. */
+struct proxy_fetls_state {
+  uint8_t have_ssl;             /* the listener terminates TLS at all */
+  uint8_t mode;                 /* 0 none, 1 optional, 2 required */
+  uint8_t require_cn;
+  uint8_t crl_loaded;           /* a revocation list was read with the CA */
+  uint32_t generation;          /* 0 as created, +1 per replacement */
+  char cn_pattern[256];         /* "" unless require_cn */
+  char ca_path[256];
+};
+/* Returns 0 and fills *out, or -ENOENT when no listener has this key. */
+int proxy_get_frontend_tls_state(struct proxy_ent *key, struct proxy_fetls_state *out);
 /* Live client-connection gauge and refusal count of a listener
  * (connectionLimit on a fullproxy rule). 0 on success, -1 when no listener
  * matches the key. */

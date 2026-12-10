@@ -1665,18 +1665,10 @@ proxy_delete_entry__(proxy_ent_t *ent, proxy_arg_t *arg, int *mfd,
     // Note: Global SSL certificates are NOT cleaned up here
     // They remain available for other proxies that may use the same hostname
     
-    // Cleanup heap-allocated proxy_arg if present
-    // Order matters to prevent double-free:
-    //   1. Clear SSL_CTX ex_data pointer FIRST (so OpenSSL callback won't free it)
-    //   2. Then manually free the memory
-    // This prevents race: proxy_pdestroy() calls SSL_CTX_free() -> callback attempts free
+    // Free the rule's heap-allocated proxy_arg. No TLS context holds it: the
+    // frontend context keeps its own copy of the client check, so the kept
+    // listener goes on verifying client certificates as the rule asked.
     if (node->arg_ptr) {
-#ifdef HAVE_MTLS
-      // For mTLS mode: Clear ex_data to prevent OpenSSL callback from freeing
-      if (node->val.ssl_ctx && g_ssl_ctx_proxy_arg_index >= 0) {
-        SSL_CTX_set_ex_data((SSL_CTX*)node->val.ssl_ctx, g_ssl_ctx_proxy_arg_index, NULL);
-      }
-#endif
 #ifdef HAVE_PROXY_EXTRA_DEBUG
       log_debug("[MEM] Freeing heap-allocated proxy_arg=%p for %s:%u",
                 (void*)node->arg_ptr,
