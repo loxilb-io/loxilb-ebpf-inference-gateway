@@ -47,6 +47,8 @@
 #include "sockproxy_l7hdr_guard.h" /* same field guard as the H1 splice */
 #include "notify.h"
 #include "log.h"
+#include "sockproxy_h1_hdr.h"         /* after log.h: it logs */
+#include "sockproxy_fwd_for.h"        /* a rule's X-Forwarded-* (forwarded_for) */
 #include "sockproxy_native_prio.h"       /* the body key and its rename */
 #include "sockproxy_native_prio_note.h"  /* after log.h: it logs */
 
@@ -6040,6 +6042,70 @@ h2_have_tepval:
       if (tepval)
         sp_native_prio_note(&tepval->fc, stream->svc_ident, 1, 0);
     }
+  }
+
+  /* A rule with forwarded_for owns X-Forwarded-For, -Proto and -Host on its
+   * HTTP/2 streams too, as on HTTP/1.1, last of the header edits: the
+   * client's fields under those names are dropped and the gateway's written
+   * -- the client socket's peer, the scheme of the client connection, and
+   * the stream's own authority. The strings stay in scope until the request
+   * is submitted or bridged. Allocation failure fails closed. */
+  char ff_peer[INET6_ADDRSTRLEN] = "";
+  char ff_host[SP_FWD_FOR_HOST_MAX + 1] = "";
+  if (tepval && tepval->forwarded_for) {
+    const char *ff_proto = (pfe->ssl != NULL || pfe->ktls_enabled) ? "https" : "http";
+    nghttp2_nv *out = calloc(nheaders + 3, sizeof(*out));
+    struct sockaddr_in ff_sa;
+    socklen_t ff_sl = sizeof(ff_sa);
+    size_t n = 0;
+
+    if (!out) {
+      free(security_headers_nv);
+      if (l7_hdr_built)
+        proxy_h2_free_l7_req_headers(l7_headers_nv, &l7_hdr_ctx);
+      log_error("[HTTP/2] stream %d: cannot allocate the forwarded-header set",
+                stream->stream_id);
+      return -1;
+    }
+    if (getpeername(pfe->fd, (struct sockaddr *)&ff_sa, &ff_sl) == 0 &&
+        ff_sa.sin_family == AF_INET)
+      inet_ntop(AF_INET, &ff_sa.sin_addr, ff_peer, sizeof(ff_peer));
+    /* The authority, or a host field where the client sent none. */
+    for (int pass = 0; pass < 2 && !ff_host[0]; pass++) {
+      const char *want = pass == 0 ? ":authority" : "host";
+      for (size_t i = 0; i < nheaders; i++) {
+        if (headers[i].namelen != strlen(want) ||
+            strncasecmp((const char *)headers[i].name, want, headers[i].namelen) != 0)
+          continue;
+        if (headers[i].valuelen > 0 && headers[i].valuelen <= SP_FWD_FOR_HOST_MAX &&
+            !memchr(headers[i].value, '\0', headers[i].valuelen)) {
+          memcpy(ff_host, headers[i].value, headers[i].valuelen);
+          ff_host[headers[i].valuelen] = '\0';
+          if (l7_hdr_field_has_break(ff_host))
+            ff_host[0] = '\0';
+        }
+        break;
+      }
+    }
+    for (size_t i = 0; i < nheaders; i++)
+      if (!sp_fwd_for_h2_owned(headers[i].name, headers[i].namelen))
+        out[n++] = headers[i];
+    if (ff_peer[0])
+      out[n++] = (nghttp2_nv){ (uint8_t *)"x-forwarded-for", (uint8_t *)ff_peer,
+                               sizeof("x-forwarded-for") - 1, strlen(ff_peer),
+                               NGHTTP2_NV_FLAG_NONE };
+    out[n++] = (nghttp2_nv){ (uint8_t *)"x-forwarded-proto", (uint8_t *)ff_proto,
+                             sizeof("x-forwarded-proto") - 1, strlen(ff_proto),
+                             NGHTTP2_NV_FLAG_NONE };
+    if (ff_host[0])
+      out[n++] = (nghttp2_nv){ (uint8_t *)"x-forwarded-host", (uint8_t *)ff_host,
+                               sizeof("x-forwarded-host") - 1, strlen(ff_host),
+                               NGHTTP2_NV_FLAG_NONE };
+    free(security_headers_nv);
+    security_headers_nv = out;
+    security_headers_built = 1;
+    headers = out;
+    nheaders = n;
   }
 
   if (bridge_h1) {

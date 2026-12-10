@@ -915,149 +915,74 @@ proxy_send_local_100_continue(proxy_fd_ent_t *pfe)
   return 0;
 }
 
-/* The first occurrence of `needle` in hay[0..hlen), compared without regard
- * to case; NULL when there is none. */
-static const uint8_t *
-sp_mem_casefind(const uint8_t *hay, size_t hlen, const char *needle)
-{
-  size_t nlen = strlen(needle);
-
-  if (nlen == 0 || hlen < nlen)
-    return NULL;
-  for (size_t i = 0; i + nlen <= hlen; i++) {
-    if (strncasecmp((const char *)hay + i, needle, nlen) == 0)
-      return hay + i;
-  }
-  return NULL;
-}
+/* The header-block edits (strip a header, strip a family, splice a line)
+ * live in sockproxy_h1_hdr.h, where the unit test reaches them; a rule's
+ * X-Forwarded-* rewrite in sockproxy_fwd_for.h. */
+#include "sockproxy_h1_hdr.h"
+#include "sockproxy_fwd_for.h"
 
 /**
- * Inject X-Forwarded-* headers into HTTP request before forwarding to backend
+ * Add X-Forwarded-Proto and X-Forwarded-Host to an HTTPS request before it is
+ * forwarded, so a backend behind the TLS listener knows the scheme and the
+ * host the client used.
  *
- * Adds protocol awareness headers so backend knows original client protocol/host.
- * Required for HTTPS→HTTP proxying to prevent mixed content issues.
+ * buf begins at a request's first byte and holds its head whole: the parse
+ * phase's buffer, or a relayed read the request framer marked as a header
+ * block (creq_blk.hdr_block). That head, the first in buf, gets the two
+ * lines before the blank line that ends it. They are added to whatever the
+ * client sent under the same names, never in place of it; a rule with
+ * forwarded_for writes the three names itself instead (sockproxy_fwd_for.h)
+ * and this is not called for it.
  *
- * Headers injected:
- * - X-Forwarded-Proto: https  (tells backend original protocol)
- * - X-Forwarded-Host: domain  (tells backend original hostname)
+ * X-Forwarded-Host repeats the head's own Host line when it has exactly one,
+ * of at most 255 bytes. The body is not looked at: the lines go in before
+ * the blank line, so a chunked body, and one that arrived in the same read,
+ * move back whole. An upgrade request (a WebSocket handshake and the like) is
+ * an ordinary request here. Every search stays inside buflen: the buffer is
+ * not NUL-terminated at its data, and past it may lie an earlier request.
  *
- * An upgrade request (a WebSocket handshake and the like) is ordinary HTTP/1.1
- * text and gets the headers like any other request. Every search stays
- * inside buflen: the buffer is not NUL-terminated at its data, and what lies
- * past it may be an earlier request's bytes on the same connection. So a
- * body that contains "Connection: Upgrade" or "Transfer-Encoding: chunked"
- * changes nothing, and neither do stale bytes.
+ * Without room in the buffer for the lines the request leaves as it came.
  *
- * @param buf     Buffer containing HTTP request (modified in-place)
- * @param buflen  Current length of data in buffer
- * @param bufsize Maximum buffer size (SP_SOCK_MSG_LEN)
- * @param is_ssl  1 if client connection is HTTPS, 0 if HTTP
- * @param host    Original Host header value (or NULL)
- * @return New length of buffer after injection, or -1 on error
+ * @param buf     Buffer holding the request (modified in place)
+ * @param buflen  Bytes of it in use
+ * @param bufsize The buffer's size (SP_SOCK_MSG_LEN)
+ * @param is_ssl  1 if the client connection is HTTPS
+ * @return The new length (buflen when nothing was added)
  */
-static ssize_t
-inject_forwarded_headers(uint8_t *buf, size_t buflen, size_t bufsize,
-                         int is_ssl, const char *host)
+static size_t
+inject_forwarded_headers(uint8_t *buf, size_t buflen, size_t bufsize, int is_ssl)
 {
-  // P7: Validate this is HTTP text data, not binary (check for HTTP method)
-  if (buflen < 4 || (memcmp(buf, "GET ", 4) != 0 &&
-                      memcmp(buf, "POST", 4) != 0 &&
-                      memcmp(buf, "PUT ", 4) != 0 &&
-                      memcmp(buf, "DELE", 4) != 0 &&
-                      memcmp(buf, "HEAD", 4) != 0 &&
-                      memcmp(buf, "PATC", 4) != 0)) {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-    log_debug("[BINARY_SKIP] Skipping header injection for non-HTTP data (first 4 bytes: %02x %02x %02x %02x)",
-              buflen >= 4 ? buf[0] : 0, buflen >= 4 ? buf[1] : 0,
-              buflen >= 4 ? buf[2] : 0, buflen >= 4 ? buf[3] : 0);
-#endif
-    return buflen;  // Return unchanged - this is binary data
-  }
+  char host[SP_FWD_FOR_HOST_MAX + 1];
+  size_t off = 0, mlen, need;
+  uint8_t *hend;
+  int has_host;
 
-  char *headers_end;
-  size_t header_insert_len = 0;
-  char inject_buf[512];
-
-  // Only inject if client connection was HTTPS
-  if (!is_ssl) {
-    return buflen;  // No modification needed for HTTP→HTTP
-  }
-
-  // Find end of headers (\r\n\r\n marker)
-  headers_end = memmem(buf, buflen, "\r\n\r\n", 4);
-  if (!headers_end) {
-    // Malformed HTTP request - no header end marker
+  if (!is_ssl)
+    return buflen;   /* HTTP to HTTP: nothing to tell */
+  while (off < buflen && (buf[off] == '\r' || buf[off] == '\n'))
+    off++;           /* the CRLF a client may send between two requests */
+  if (off == buflen)
+    return buflen;
+  hend = memmem(buf + off, buflen - off, "\r\n\r\n", 4);
+  if (!hend) {
     log_trace("inject_forwarded_headers: No header end marker found");
-    return buflen;  // Return unchanged
+    return buflen;
   }
-
-  // SAFETY: Skip modification if Transfer-Encoding: chunked is present
-  // (Rare for requests, but possible with POST/PUT uploads)
-  // NOTE: This is for REQUEST chunking only. Response chunking is detected elsewhere.
-  // Looked for in the header block only (through the CRLF that ends its last line).
-  if (sp_mem_casefind(buf, (size_t)(headers_end - (char *)buf) + 2,
-                      "Transfer-Encoding: chunked") != NULL) {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-    log_debug("[FORWARDED_INJECT_SKIP] Skipping header injection for chunked request "
-              "(would corrupt chunk boundaries)");
-#endif
-    return buflen;  // Skip injection to preserve chunk integrity
+  has_host = sp_fwd_for_host(buf + off, (size_t)(hend - (buf + off)) + 2,
+                             host, sizeof(host));
+  need = sp_fwd_for_line_len(SP_FWD_FOR_XFP, "https");
+  if (has_host)
+    need += sp_fwd_for_line_len(SP_FWD_FOR_XFH, host);
+  mlen = buflen - off;
+  if (off >= bufsize || mlen + need >= bufsize - off) {
+    log_debug("inject_forwarded_headers: no room for %zu bytes (%zu of %zu in use), "
+              "the request leaves as it came", need, buflen, bufsize);
+    return buflen;
   }
-
-  // Build headers to inject (before final \r\n\r\n)
-  snprintf(inject_buf, sizeof(inject_buf),
-           "X-Forwarded-Proto: https\r\n"
-           "%s%s%s",
-           host ? "X-Forwarded-Host: " : "",
-           host ? host : "",
-           host ? "\r\n" : "");
-
-  header_insert_len = strlen(inject_buf);
-
-  // Check buffer space
-  if (buflen + header_insert_len > bufsize) {
-    log_error("inject_forwarded_headers: Buffer overflow - need %zu bytes, have %zu",
-              buflen + header_insert_len, bufsize);
-    return -1;
-  }
-
-  // Calculate insertion point (AFTER first \r\n, before second \r\n of \r\n\r\n)
-  // headers_end points to first \r of \r\n\r\n, we want to insert after the \n
-  char *insert_point = headers_end + 2;  // Skip first \r\n
-  size_t insert_offset = insert_point - (char *)buf;
-  size_t tail_len = buflen - insert_offset;  // Length of "\r\n" + body
-
-  // Move tail (insert_point onwards) to make space
-  memmove(insert_point + header_insert_len, insert_point, tail_len);
-
-  // Insert new headers
-  memcpy(insert_point, inject_buf, header_insert_len);
-
-  #ifdef HAVE_PROXY_EXTRA_DEBUG
-  log_debug("inject_forwarded_headers: Injected %zu bytes at offset %zu (X-Forwarded-Proto: https%s%s)",
-            header_insert_len, insert_offset,
-            host ? ", X-Forwarded-Host: " : "",
-            host ? host : "");
-  #endif
-
-  // Debug: Show headers after injection (first 200 bytes)
-  #ifdef HAVE_PROXY_EXTRA_DEBUG
-  {
-    char preview[256];
-    size_t preview_len = (buflen + header_insert_len) < 200 ? (buflen + header_insert_len) : 200;
-    memcpy(preview, buf, preview_len);
-    preview[preview_len] = '\0';
-    // Replace non-printable chars for logging
-    for (size_t i = 0; i < preview_len; i++) {
-      if (preview[i] == '\r') preview[i] = '\\';
-      else if (preview[i] == '\n') preview[i] = 'n';
-      else if (preview[i] < 32 || preview[i] > 126) preview[i] = '.';
-    }
-    log_debug("   Request after injection: %s", preview);
-  }
-  #endif
-
-  return buflen + header_insert_len;
+  (void)l7h1_splice_header(buf + off, &mlen, bufsize - off, SP_FWD_FOR_XFP, "https");
+  if (has_host)
+    (void)l7h1_splice_header(buf + off, &mlen, bufsize - off, SP_FWD_FOR_XFH, host);
+  return off + mlen;
 }
 
 /**
@@ -1190,8 +1115,7 @@ inject_request_id_header(void *msg, size_t *len, size_t bufsize,
  * =========================================================================== */
 
 /* The three header-block edits (strip a header, strip a family, splice a
- * line) live in sockproxy_h1_hdr.h, where the unit test reaches them. */
-#include "sockproxy_h1_hdr.h"
+ * line) are included above, ahead of inject_forwarded_headers. */
 #include "sockproxy_llmd_fwd.h"
 #include "sockproxy_native_prio.h"
 #include "sockproxy_native_prio_note.h"
@@ -1262,8 +1186,9 @@ l7_inject_req_headers_h1(proxy_fd_ent_t *pfe, proxy_map_ent_t *node,
     return buflen;
   if (!memmem(buf, buflen, "\r\n\r\n", 4))
     return buflen;
-  /* Chunked request bodies: a header splice shifts the body and would corrupt
-   * chunk boundaries — skip (same invariant as inject_forwarded_headers). */
+  /* Chunked request bodies: the policy's edits keep their own guard and skip
+   * them (a rule's forwarded_for and the HTTPS listener's X-Forwarded-Proto
+   * no longer do: the body only moves back, whole). */
   {
     size_t scan = (buflen < 2048) ? buflen : 2048;
     if (memmem(buf, scan, "Transfer-Encoding: chunked", 26) ||
@@ -1309,6 +1234,40 @@ proxy_svc_forwards_netid(proxy_map_ent_t *node)
     return 0;
   ai_gw_svc_ident(node->key.xip, node->key.xport, svc_ident, sizeof(svc_ident));
   return (ai_gw_netid_bound(svc_ident) & AI_GW_NETID_FWD) != 0;
+}
+
+/* Whether the pool a request rides writes X-Forwarded-For, -Proto and -Host
+ * itself (the rule's forwarded_for, kept in place across a refresh). */
+static inline int
+sp_pool_forwards_for(const void *epv)
+{
+  return epv && ((const proxy_epval_t *)epv)->forwarded_for;
+}
+
+/* The rule's X-Forwarded-For, -Proto and -Host on the request bytes in
+ * buf[0, *len), which begin at a request's first byte with every head in
+ * them whole (sockproxy_fwd_for.h). X-Forwarded-For is the client socket's
+ * peer, X-Forwarded-Proto the scheme of the client connection. 0: rewritten
+ * (a head without room leaves with the names removed only); -1: a head could
+ * not be found, and the bytes must not be relayed. */
+static int
+sp_fwd_for_apply(proxy_fd_ent_t *pfe, uint8_t *buf, size_t *len)
+{
+  char peer[INET6_ADDRSTRLEN] = "";
+  struct sockaddr_in sa;
+  socklen_t sl = sizeof(sa);
+  sp_fwd_for_vals_t v;
+  int r;
+
+  if (getpeername(pfe->fd, (struct sockaddr *)&sa, &sl) == 0 && sa.sin_family == AF_INET)
+    inet_ntop(AF_INET, &sa.sin_addr, peer, sizeof(peer));
+  v.peer = peer[0] ? peer : NULL;
+  v.proto = (pfe->ssl != NULL || pfe->ktls_enabled) ? "https" : "http";
+  r = sp_fwd_for_rewrite(buf, len, SP_SOCK_MSG_LEN, &v);
+  if (r > 0)
+    log_debug("[FWD_FOR] fd=%d %d request head(s) leave without X-Forwarded-*: "
+              "no room in the buffer, the client's lines were removed", pfe->fd, r);
+  return r < 0 ? -1 : 0;
 }
 
 /*
@@ -1617,6 +1576,7 @@ proxy_sockmap_owned_dirs(proxy_map_ent_t *ent, proxy_epval_t *epv,
     in.sse_mode = epv->sse_mode;
     in.pd_disagg_mode = epv->pd_disagg_enabled;
     in.ai_gw_mode = epv->ai_gw_mode;
+    in.forwards_for = epv->forwarded_for;
     apikey_auth = epv->apikey_auth;
   } else {
     apikey_auth = 0;
@@ -4283,6 +4243,9 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
          * place: a rule emptied or refilled keeps its pool, so a request
          * never reaches another rule's pool in between. */
         tepval->no_ep_status = arg->no_ep_status;
+        /* So does the forwarded-header rewrite: an open connection's next
+         * request reads it from this pool (sockproxy_fwd_for.h). */
+        tepval->forwarded_for = arg->forwarded_for;
         /* Requests admitted from here on; a claim already held settles
          * for what it was granted. */
         tepval->ai_default_tokens = arg->ai_default_tokens;
@@ -4461,6 +4424,7 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
         sp_fc_apply_rule(tepval, arg, new_ent, 1);
         tepval->hold_mode = arg->half_close_mode;
         tepval->no_ep_status = arg->no_ep_status;
+        tepval->forwarded_for = arg->forwarded_for;
         tepval->ppv2 = arg->ppv2 ? 1 : 0;
         tepval->ai_default_tokens = arg->ai_default_tokens;
         tepval->ai_objective_strict = arg->ai_objective_strict;
@@ -4913,6 +4877,7 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   sp_fc_apply_rule(tepval, arg, new_ent, 1);
   tepval->hold_mode = arg->half_close_mode;
   tepval->no_ep_status = arg->no_ep_status;
+  tepval->forwarded_for = arg->forwarded_for;
   tepval->ppv2 = arg->ppv2 ? 1 : 0;
   tepval->ai_default_tokens = arg->ai_default_tokens;
   tepval->ai_objective_strict = arg->ai_objective_strict;
@@ -14385,47 +14350,18 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
     if (pfe->pd_phase == PD_PHASE_NONE && !pfe->pd_sg_active)
       pd_request_usage_prepare(pfe, (proxy_epval_t *)pfe->epv);
 
-    // CRITICAL FIX: Detect chunked requests BEFORE calling inject_forwarded_headers()
-    // Prevents binary data corruption from scanning chunk data as text
-    int is_chunked_request = 0;
-    if (pfe->rcv_off > 30) {
-      size_t search_len = (pfe->rcv_off < 2048) ? pfe->rcv_off : 2048;
-      if (memmem(pfe->rcvbuf, search_len, "Transfer-Encoding: chunked", 26) != NULL ||
-          memmem(pfe->rcvbuf, search_len, "transfer-encoding: chunked", 26) != NULL) {
-        is_chunked_request = 1;
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-        log_debug("[CHUNKED_REQUEST_DETECTED] fd=%d: Chunked request detected, "
-                  "skipping inject_forwarded_headers() to prevent corruption", fd);
-#endif
-      }
-    }
+    /* The request's head is whole at the buffer's first byte (the routing
+     * parser framed it: http_hdrs_done). A rule with forwarded_for writes
+     * X-Forwarded-For, -Proto and -Host itself, below, after the listener's
+     * L7 policy; every other request on an HTTPS listener gets -Proto and
+     * -Host added here, chunked or not, whatever its body. */
+    int fwd_for = sp_pool_forwards_for(pfe->epv);
 
-    // Inject X-Forwarded-Proto headers before forwarding to backend
-    // SKIP for chunked requests to prevent buffer corruption
-    ssize_t new_len = pfe->rcv_off;  // Default: no modification
-
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-    // CRITICAL: Detect if connection is HTTPS (check both SSL and kTLS)
-    int is_https = (pfe->ssl != NULL) || pfe->ktls_enabled;
-    log_debug("[HEADER_INJECT] fd=%d: is_chunked=%d, is_https=%d (ssl=%p, ktls=%d), rcv_off=%zu",
-              fd, is_chunked_request, is_https, pfe->ssl, pfe->ktls_enabled, pfe->rcv_off);
-#endif
-    if (!is_chunked_request) {
-      new_len = inject_forwarded_headers(pfe->rcvbuf, pfe->rcv_off, SP_SOCK_MSG_LEN,
-                                         pfe->ssl != NULL,
-                                         pfe->http_hvok ? pfe->host_url : NULL);
-      if (new_len < 0) {
-        log_error("Failed to inject X-Forwarded-Proto headers for fd=%d", fd);
-        return SP_FWD_RESTART; // Restart
-      }
-    } else {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-      log_debug("[HEADER_INJECT_PREVENTED] fd=%d: Skipped inject_forwarded_headers() "
-                "for chunked request (prevents binary data corruption)", fd);
-#endif
+    if (!fwd_for && pfe->http_hdrs_done) {
+      pfe->rcv_off = inject_forwarded_headers(pfe->rcvbuf, pfe->rcv_off, SP_SOCK_MSG_LEN,
+                                              pfe->ssl != NULL || pfe->ktls_enabled);
+      pfe_rcv_note(pfe);
     }
-    pfe->rcv_off = new_len;
-    pfe_rcv_note(pfe);
 
     /* NEW L7-gated request-header
      * injection — X-Forwarded-For (the inbound chain replaced by the real TCP
@@ -14434,8 +14370,8 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
      * X-Forwarded-Port/Proto + insertHeaders SET/ADD/REMOVE. Gated on
  * node->has_l7_policy: a pure no-op for the AI peer /
      * un-configured listeners (has_l7_policy==0), so that path is
- * byte-for-byte unchanged. Runs AFTER the legacy
- * inject_forwarded_headers (untouched). */
+ * byte-for-byte unchanged. Runs AFTER inject_forwarded_headers and
+ * before a rule's forwarded_for rewrite. */
     {
       proxy_map_ent_t *l7node = (proxy_map_ent_t *)pfe->head;
       if (l7node && l7_policy_on(l7node)) {
@@ -14443,6 +14379,24 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
                                                 pfe->rcv_off, SP_SOCK_MSG_LEN, fd);
         pfe_rcv_note(pfe);
       }
+    }
+
+    /* The rule's own X-Forwarded-* last of the header edits that may write
+     * those names, so the L7 policy's cannot outlive it: every request head
+     * in the buffer, pipelined ones included (sockproxy_fwd_for.h). A buffer
+     * whose heads cannot all be found is not forwarded, and the connection
+     * ends: the client's values must not reach the backend. */
+    if (fwd_for) {
+      size_t ff_len = pfe->rcv_off;
+
+      if (!pfe->http_hdrs_done || sp_fwd_for_apply(pfe, pfe->rcvbuf, &ff_len) < 0) {
+        log_debug("[FWD_FOR] fd=%d the request heads cannot be rewritten whole: "
+                  "nothing forwarded, closing", pfe->fd);
+        shutdown(pfe->fd, SHUT_RDWR);
+        return SP_FWD_RESTART;
+      }
+      pfe->rcv_off = ff_len;
+      pfe_rcv_note(pfe);
     }
 
     /* Drop the tenant credential before it leaves the gateway. Runs after the
@@ -15514,6 +15468,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
 
     if (!pfe->odir) {  // Client → Proxy direction (odir=0)
       const char *phurl = "";
+      llhttp_t ff_cont;     /* the framer before this read, when it is inside a body */
+      int ff_cont_ok = 0;
 
       /* After a 101 the client's bytes are relayed as they come: no gate
        * re-arm, no parse, no header edit (sp_h1_switched). */
@@ -15527,6 +15483,21 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * its own framing and is counted by nghttp2, not here. */
       if (!pfe->h2_session && rc > 0) {
         uint32_t fwd_before = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+        /* On a forwarded_for pool every request boundary goes back to the
+         * parse phase, which must begin at a request. A read that lands on
+         * an empty buffer while the framer is inside a request's body is
+         * that body's rest, the head having gone already (a pipelined
+         * request whose body was still to come). Where the request ends in
+         * the read is found below on a copy of the framer as it stands now,
+         * before the read moves it (sp_fwd_for_cont_len). */
+        if (pfe->rcv_off == 0 && !h1_switched && pfe->creq_parser_inited &&
+            pfe->creq_blk.open && !pfe->creq_blk.in_head &&
+            pfe->stream_body_remaining == 0 && !pfe->json_guard_streaming &&
+            llhttp_get_errno(&pfe->creq_parser) == HPE_OK &&
+            sp_pool_forwards_for(pfe->epv)) {
+          ff_cont = pfe->creq_parser;
+          ff_cont_ok = 1;
+        }
         enum llhttp_errno ferr = creq_feed(pfe, (char *)pfe->rcvbuf + pfe->rcv_off, (size_t)rc);
         /* A request the framer refuses is refused here, before the parse
          * phase and the relay: no byte of it reaches a backend. */
@@ -15643,6 +15614,36 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           continue;   /* body chunk fully consumed — next burst read */
         }
       }
+      /* forwarded_for: the rest of a request whose head has gone (see the
+       * copy above). It is relayed as it came, up to the request's end; the
+       * bytes after it begin the next request and go on, at the buffer's
+       * first byte, to the gate re-arm and the parse phase below, which
+       * would otherwise take the body bytes for a request of their own. */
+      if (ff_cont_ok && rc > 0) {
+        size_t ff_take = 0;
+        int ff_ends = sp_fwd_for_cont_len(&ff_cont, pfe->rcvbuf, (size_t)rc, &ff_take);
+
+        if (ff_ends < 0 || pfe->rfd[0] <= 0) {
+          log_debug("[FWD_FOR] fd=%d the rest of a request whose head has gone: %s, closing",
+                    pfe->fd, ff_ends < 0 ? "does not parse" : "no backend leg");
+          shutdown(pfe->fd, SHUT_RDWR);
+          return -1;
+        }
+        if (ff_take > 0) {
+          PROXY_ENT_LOCK(pfe);
+          pfe_ent_accouting(pfe, ff_take, 0);
+          PROXY_ENT_UNLOCK(pfe);
+          if (proxy_multiplexor(pfe, pfe->rcvbuf, ff_take)) {
+            log_error("[FWD_FOR] fd=%d relay of %zu body bytes failed", pfe->fd, ff_take);
+            return -1;
+          }
+        }
+        if (ff_take == (size_t)rc)
+          continue;   /* the request goes on, or ended with the read */
+        memmove(pfe->rcvbuf, pfe->rcvbuf + ff_take, (size_t)rc - ff_take);
+        rc -= (int)ff_take;
+        creq_block_rebase(&pfe->creq_blk);
+      }
 
       /* KA-FIX : release the stale backend leg of a COMPLETED P/D request
        * before parsing the next keep-alive request. rfd[]/n_rfd are cleared ONLY by
@@ -15703,7 +15704,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * fall. On the relay path a header block split over two reads would
        * pass unstripped. So such a service re-enters the parse phase at
        * each boundary too when it is not an AI-gateway service. One that is
-       * has the arm above, with its condition on a running stream. */
+       * has the arm above, with its condition on a running stream. A rule
+       * with forwarded_for owns X-Forwarded-For, -Proto and -Host the same
+       * way, and so does the pool this connection rides: its next request
+       * rides it too unless the parse phase releases the leg. */
       /* A connection that is to end because its pool is gone: nothing it
        * sends is relayed any more (sockproxy_held_conn.h). */
       if (atomic_load_explicit(&pfe->held_end, memory_order_relaxed)) {
@@ -15772,7 +15776,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           proxy_release_rfd_ctx(pfe);
         } else if (mcp_boundary || ai_gw_boundary || l7_boundary ||
                    (!ai_gw_conn &&
-                    proxy_svc_forwards_netid((proxy_map_ent_t *)pfe->head))) {
+                    (proxy_svc_forwards_netid((proxy_map_ent_t *)pfe->head) ||
+                     sp_pool_forwards_for(pfe->epv)))) {
           log_trace("[KA_FIX] fd=%d gate re-arm on live backend leg "
                     "(n_rfd=%d rfd0=%d)", pfe->fd, pfe->n_rfd, pfe->rfd[0]);
           pfe->ka_reparse = 1;
@@ -16625,6 +16630,28 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           if (sp_rc) {
             return -1; // Restart
           }
+          /* The raw relay below hands the backend bytes the gateway could not
+           * frame as a request, so it cannot write a rule's X-Forwarded-*
+           * into them. A rule with forwarded_for answers 400 instead and the
+           * connection ends: a backend more lenient than the framer would
+           * otherwise read the client's own values. */
+          if (pfe->odir == 0 && sp_pool_forwards_for(pfe->epv)) {
+            static const char fwd_for_400[] =
+              "HTTP/1.1 400 Bad Request\r\n"
+              "Content-Type: application/json\r\n"
+              "Connection: close\r\n"
+              "\r\n"
+              "{\"error\":\"bad_request\",\"message\":\"unparseable request "
+              "refused\"}\r\n";
+            proxy_note_local_refusal(pfe, 400);
+            proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
+            sp_raw_refusal_write(pfe, fwd_for_400, sizeof(fwd_for_400) - 1,
+                                 MSG_NOSIGNAL, AI_GW_STAGE_FRAMING);
+            shutdown(pfe->fd, SHUT_RDWR);
+            log_debug("[FWD_FOR] fd=%d parse error on a rule that writes "
+                      "X-Forwarded-*: refused, nothing relayed", pfe->fd);
+            return -1;
+          }
         }
       }
     } else {
@@ -16809,85 +16836,50 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         shutdown(pfe->fd, SHUT_RDWR);
         return -1;
       }
-      // CRITICAL FIX: Inject X-Forwarded-Proto headers for Keep-Alive requests
-      // When backend already exists (Keep-Alive), we bypass HTTP parsing above,
-      // but we MUST still inject headers for EVERY request on client→backend path.
-      // Only inject for client→backend (odir=0), not backend→client (odir=1),
-      // and never into the bytes of a protocol the connection switched to.
-      if (!pfe->odir && pfe->ssl && !h1_switched) {
-        // P7 FIX: Only inject headers if this packet contains COMPLETE headers
-        // Check for header end marker (\r\n\r\n) in current packet
-        char *headers_end_check = memmem(pfe->rcvbuf, rc, "\r\n\r\n", 4);
-        int should_inject = (headers_end_check != NULL);
+      /* A rule with forwarded_for: its X-Forwarded-* are written below. */
+      int relay_fwd_for = !pfe->odir && !h1_switched && sp_pool_forwards_for(pfe->epv);
 
-        // P7 FIX: If body is present, skip injection to prevent corruption
-        // Body data in same packet as headers means Content-Length mismatch risk
-        if (should_inject && headers_end_check) {
-          size_t header_len = (headers_end_check + 4) - (char*)pfe->rcvbuf;
-          size_t body_in_packet = rc - header_len;
-
-          // If there's substantial body data (>10 bytes), this is likely a complete
-          // POST request with JSON body - DON'T inject to avoid corrupting body
-          if (body_in_packet > 10) {
-            should_inject = 0;
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-            log_debug("[INJECT_SKIP_BODY] fd=%d: Packet contains %zu bytes of body, "
-                      "skipping injection to prevent corruption", fd, body_in_packet);
-#endif
-          }
-        }
-
-        // CRITICAL FIX: Detect chunked requests BEFORE calling inject_forwarded_headers()
-        int is_chunked_keepalive = 0;
-        if (should_inject && rc > 30) {
-          size_t search_len = (rc < 2048) ? rc : 2048;
-          if (memmem(pfe->rcvbuf, search_len, "Transfer-Encoding: chunked", 26) != NULL ||
-              memmem(pfe->rcvbuf, search_len, "transfer-encoding: chunked", 26) != NULL) {
-            is_chunked_keepalive = 1;
-            should_inject = 0;
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-            log_debug("[CHUNKED_KEEPALIVE_DETECTED] fd=%d: Chunked Keep-Alive request detected, "
-                      "skipping inject_forwarded_headers() to prevent corruption", fd);
-#endif
-          }
-        }
-
-        // This is a client HTTPS connection sending data to backend
-        // Inject X-Forwarded-Proto: https header before forwarding
-        // SKIP for chunked requests or requests with body data to prevent corruption
-        ssize_t new_len = rc;  // Default: no modification
-        if (should_inject && !is_chunked_keepalive) {
-          new_len = inject_forwarded_headers(pfe->rcvbuf, rc, SP_SOCK_MSG_LEN,
-                                             1,  // is_ssl=1 (client is HTTPS)
-                                             pfe->http_hvok ? pfe->host_url : NULL);
-          if (new_len < 0) {
-            log_error("[KEEPALIVE_INJECT_FAIL] fd=%d: Failed to inject X-Forwarded-Proto on Keep-Alive request", fd);
-            return -1; // Restart
-          }
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-          if (new_len != rc) {
-            log_debug("🔧 [KEEPALIVE_INJECT] fd=%d: Injected X-Forwarded-Proto on Keep-Alive request (%zd bytes)",
-                      fd, new_len);
-          }
-#endif
-        } else if (!should_inject) {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-          log_trace("[INJECT_SKIP] fd=%d: Skipping injection (no complete headers or body present)", fd);
-#endif
-        }
-        rc = new_len;  // Update length (may be unchanged for chunked)
+      /* X-Forwarded-Proto and -Host on a keep-alive request of an HTTPS
+       * listener, as on the first: a read the request framer marked as a
+       * header block (it opens with a whole head; its body and anything
+       * after it may follow in the same read), never a body read and never
+       * the bytes of a protocol the connection switched to. A head split
+       * over two reads is not marked and goes without them. */
+      if (!pfe->odir && !relay_fwd_for && !h1_switched && pfe->creq_blk.hdr_block &&
+          (pfe->ssl != NULL || pfe->ktls_enabled)) {
+        rc = (ssize_t)inject_forwarded_headers(pfe->rcvbuf, (size_t)rc, SP_SOCK_MSG_LEN, 1);
       }
 
       /* NEW L7-gated request-header injection on
        * the keep-alive/burst egress too (H1 parity with the first-data path above).
  * Gated on has_l7_policy — no-op for the AI peer / un-configured
- * listeners. Legacy inject_forwarded_headers (above) stays untouched. */
+ * listeners. Runs after inject_forwarded_headers (above). */
       {
         proxy_map_ent_t *l7node = (proxy_map_ent_t *)pfe->head;
         if (!h1_switched && l7node && l7_policy_on(l7node)) {
           rc = (ssize_t)l7_inject_req_headers_h1(pfe, l7node, pfe->rcvbuf,
                                                  (size_t)rc, SP_SOCK_MSG_LEN, fd);
         }
+      }
+
+      /* A rule with forwarded_for owns X-Forwarded-For, -Proto and -Host on
+       * every request, after the L7 policy's edits as on the first.
+       * Its requests take the parse phase at each keep-alive
+       * boundary, so a request begins in a relayed read only where that
+       * boundary was not taken. Such a read is rewritten when it opens with
+       * a whole head (the framer's mark), every head in it; any other read
+       * in which a request begins ends the connection unrelayed: its head
+       * cannot be found whole, and the client's values must not pass. */
+      if (relay_fwd_for && pfe->creq_blk.rd_msgs > 0) {
+        size_t ff_len = (size_t)rc;
+
+        if (!pfe->creq_blk.hdr_block || sp_fwd_for_apply(pfe, pfe->rcvbuf, &ff_len) < 0) {
+          log_debug("[FWD_FOR] fd=%d a request begins in a relayed read whose heads "
+                    "cannot be rewritten whole: closing, nothing relayed", fd);
+          shutdown(pfe->fd, SHUT_RDWR);
+          return -1;
+        }
+        rc = (ssize_t)ff_len;
       }
 
       /* Same strip for a request that reaches the backend on the relay path,
