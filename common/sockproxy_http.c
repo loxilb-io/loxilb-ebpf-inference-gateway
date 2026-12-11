@@ -4070,23 +4070,6 @@ sp_radix_idents(const proxy_ent_t eps[MAX_PROXY_EP], radix_ep_ident_t out[MAX_PR
   }
 }
 
-#ifdef HAVE_RADIX_TEST_SWITCH
-/* Test builds only: with LLB_RADIX_POOLS=1 every rule that leaves prefix
- * affinity off is treated as one that declares radix with the default
- * values, at every apply site (create and refresh), so the state goes
- * through the same transitions as a declared one. A build without
- * HAVE_RADIX_TEST_SWITCH never changes the rule's arguments. */
-static void
-sp_radix_test_arg(proxy_arg_t *arg)
-{
-  const char *on = getenv("LLB_RADIX_POOLS");
-
-  if (on && strcmp(on, "1") == 0 &&
-      arg->prefix_affinity_mode == SP_PREFIX_AFFINITY_OFF)
-    arg->prefix_affinity_mode = SP_PREFIX_AFFINITY_RADIX;
-}
-#endif
-
 /* The info line of a prefix-affinity transition (sp_radix_line): one line
  * per real change, nothing for a refresh that changes nothing. */
 static void
@@ -4220,9 +4203,6 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
         /* The rule's prefix affinity follows an update in place: a CHWBL or
          * WRR_HASH pool is refreshed, not re-created, so this is the only
          * place its mode and values change. */
-#ifdef HAVE_RADIX_TEST_SWITCH
-        sp_radix_test_arg(arg);
-#endif
         {
           /* Prefix affinity of the pool: the rule's mode and values. */
           sp_radix_prev_t rprev = sp_radix_prev(tepval);
@@ -4435,9 +4415,6 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
         } else {
           tepval->pd_trie = NULL;
         }
-#ifdef HAVE_RADIX_TEST_SWITCH
-        sp_radix_test_arg(arg);
-#endif
         {
           /* Prefix affinity of the pool: the rule's mode and values. */
           sp_radix_prev_t rprev = sp_radix_prev(tepval);
@@ -4888,9 +4865,6 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
   } else {
     tepval->pd_trie = NULL;
   }
-#ifdef HAVE_RADIX_TEST_SWITCH
-  sp_radix_test_arg(arg);
-#endif
   {
     /* Prefix affinity of the pool: the rule's mode and values. */
     sp_radix_prev_t rprev = sp_radix_prev(tepval);
