@@ -47,20 +47,6 @@
 
 // mTLS constants
 #define MTLS_VERIFY_DEPTH_MAX 10     // Max certificate chain depth
-#define MTLS_RATE_LIMIT_WINDOW 60    // Rate limit window (seconds)
-#define MTLS_RATE_LIMIT_MAX 100      // Max failed attempts per IP per window
-
-// Rate limiting structure for brute-force protection
-typedef struct mtls_rate_limit {
-    uint32_t client_ip;
-    uint32_t failed_attempts;
-    time_t window_start;
-    UT_hash_handle hh;
-} mtls_rate_limit_t;
-
-// Global rate limiting hash table
-static mtls_rate_limit_t *g_mtls_rate_limits = NULL;
-static pthread_rwlock_t g_mtls_rate_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 // OpenSSL ex_data index of the mtls_fe_policy_t a frontend SSL_CTX owns.
 // Non-static: the SNI callback and the post-handshake CN check read it too.
@@ -123,67 +109,6 @@ static void mtls_fe_policy_cleanup(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
     (void)argp;
 
     free(ptr);
-}
-
-/**
- * mtls_check_rate_limit - Check if client IP is rate limited
- * @client_ip: Client IP address
- * 
- * Returns: 1 if rate limited, 0 if OK
- */
-static int mtls_check_rate_limit(uint32_t client_ip)
-{
-    mtls_rate_limit_t *entry = NULL;
-    time_t now = time(NULL);
-    int rate_limited = 0;
-
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-    struct in_addr addr = {.s_addr = client_ip};
-    log_debug("[mTLS] Checking rate limit for client IP: %s", inet_ntoa(addr));
-#endif
-
-    pthread_rwlock_wrlock(&g_mtls_rate_lock);
-    
-    HASH_FIND(hh, g_mtls_rate_limits, &client_ip, sizeof(uint32_t), entry);
-    
-    if (entry) {
-        // Check if window expired
-        if (now - entry->window_start >= MTLS_RATE_LIMIT_WINDOW) {
-            // Reset window
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-            log_debug("[mTLS] Rate limit window expired, resetting for IP %08x (old attempts: %u)",
-                      client_ip, entry->failed_attempts);
-#endif
-            entry->window_start = now;
-            entry->failed_attempts = 1;
-        } else {
-            entry->failed_attempts++;
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-            log_debug("[mTLS] Failed attempts for IP %08x: %u/%u (window: %ld/%d sec)",
-                      client_ip, entry->failed_attempts, MTLS_RATE_LIMIT_MAX,
-                      now - entry->window_start, MTLS_RATE_LIMIT_WINDOW);
-#endif
-            if (entry->failed_attempts > MTLS_RATE_LIMIT_MAX) {
-                rate_limited = 1;
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-                log_debug("[mTLS] RATE LIMITED: IP %08x exceeded max attempts (%u > %u)",
-                          client_ip, entry->failed_attempts, MTLS_RATE_LIMIT_MAX);
-#endif
-            }
-        }
-    } else {
-        // Create new entry
-        entry = calloc(1, sizeof(mtls_rate_limit_t));
-        if (entry) {
-            entry->client_ip = client_ip;
-            entry->failed_attempts = 1;
-            entry->window_start = now;
-            HASH_ADD(hh, g_mtls_rate_limits, client_ip, sizeof(uint32_t), entry);
-        }
-    }
-    
-    pthread_rwlock_unlock(&g_mtls_rate_lock);
-    return rate_limited;
 }
 
 /**
@@ -330,34 +255,6 @@ int mtls_match_cn_pattern(X509 *cert, const char *pattern)
     return match;
 }
 
-/**
- * mtls_get_client_ip - Extract client IP from SSL connection
- * @ssl: SSL connection
- * 
- * Returns: Client IP address (network byte order)
- */
-static uint32_t mtls_get_client_ip(SSL *ssl)
-{
-    int fd;
-    struct sockaddr_in addr;
-    socklen_t addr_len = sizeof(addr);
-
-    fd = SSL_get_fd(ssl);
-    if (fd < 0) {
-        return 0;
-    }
-
-    if (getpeername(fd, (struct sockaddr *)&addr, &addr_len) != 0) {
-        return 0;
-    }
-
-    if (addr.sin_family != AF_INET) {
-        return 0;  // Only IPv4 supported for now
-    }
-
-    return addr.sin_addr.s_addr;
-}
-
 // ============================================================================
 // Frontend mTLS: Client Certificate Verification
 // ============================================================================
@@ -469,18 +366,10 @@ static int mtls_client_verify_callback(int preverify_ok, X509_STORE_CTX *x509_ct
 #endif
         }
 
-        // Rate limiting check (prevent brute-force attacks)
-        uint32_t client_ip = mtls_get_client_ip(ssl);
-        if (client_ip != 0) {
-#ifdef HAVE_PROXY_EXTRA_DEBUG
-            log_debug("[mTLS] Checking rate limit for IP: %08x", client_ip);
-#endif
-            if (mtls_check_rate_limit(client_ip)) {
-                log_error("[mTLS] Client IP rate limited: %08x", client_ip);
-                atomic_fetch_add(&global_stats.mtls_rate_limited, 1);
-                return 0;
-            }
-        }
+        // A verified certificate is accepted however many connections came
+        // before it from the same address: a client certificate cannot be
+        // guessed. Per-source connection rates are the datapath security
+        // rate limits' job, which act before the handshake.
 
         // Success
         log_info("[mTLS] Client certificate verified successfully: %s", buf);
