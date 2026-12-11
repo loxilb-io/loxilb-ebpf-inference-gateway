@@ -250,6 +250,9 @@ jobs:
       - name: The capacity-queue deadline timer is opened by proxy_main before any worker thread (source invariant, mutation-tested)
         run: make -C common check_deadline_init_order
 
+      - name: Prefix routing is turned on by the rule only; the old test switch is named nowhere (source invariant)
+        run: make -C common check_no_radix_test_switch
+
       - name: P/D completion detectors and the prefill/decode status verdicts (ASan)
         run: make -C common test_pd_complete && ./common/test_pd_complete
 

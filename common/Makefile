@@ -652,6 +652,12 @@ check_deadline_init_order:
 	sh ./check_deadline_init_order.sh
 	sh ./check_deadline_init_order_mutations.sh
 
+# Prefix routing is turned on by the rule's own arguments only: no build
+# define, environment variable or helper of the old test switch is named.
+.PHONY: check_no_radix_test_switch
+check_no_radix_test_switch:
+	sh ./check_no_radix_test_switch.sh
+
 # Phase 76-07 (FR-10): stateless cookie token derive/verify + miss->rehash +
 # constant-time + cross-peer-failover C unit. Standalone — includes only the pure
 # sockproxy_cookie.h primitives, links -lssl -lcrypto (the already-linked HMAC).
