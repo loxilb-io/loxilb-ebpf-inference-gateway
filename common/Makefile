@@ -1375,6 +1375,19 @@ test_creq: test_creq_block
 	./test_creq_block
 	python3 test_h1_refusal_keep.py
 
+# A rule's X-Forwarded-For, -Proto and -Host (sockproxy_fwd_for.h): every
+# request head in a buffer the parse phase forwards is rewritten, pipelined
+# ones included, and no body byte changes; read back with the real llhttp.
+# Address and undefined-behaviour sanitizers on.
+test_fwd_for: test_fwd_for.c sockproxy_fwd_for.h sockproxy_h1_hdr.h sockproxy_l7hdr_guard.h llhttp.c httpapi.c http.c
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -c -o test_fwd_for.to $< -I.
+	$(CC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ test_fwd_for.to llhttp.c httpapi.c http.c -I.
+	rm -f test_fwd_for.to
+
+.PHONY: test_fwdfor
+test_fwdfor: test_fwd_for
+	./test_fwd_for
+
 # The request framer and the routing parser end a request's head, and the
 # request, at the same byte for every input (two llhttp parsers set up as the
 # gateway sets them up). Address and undefined-behaviour sanitizers on.
@@ -1667,7 +1680,7 @@ test_sync: test_sockproxy_sync_emit
 
 clean:
 	rm -f test_pd_request_limit_bin test_pd_refusal_bin
-	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_fetls_state test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle
+	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_fetls_state test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_fwd_for test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle
 
 # Phase 93-06 build-hygiene (see DEPFLAGS above): pull in the gcc-generated header
 # dependency files so any header edit forces the correct recompiles. `-include` with

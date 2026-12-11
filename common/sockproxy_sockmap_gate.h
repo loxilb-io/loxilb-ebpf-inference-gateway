@@ -22,6 +22,9 @@
  *                            (usage, stream end) is accounting, and the control
  *                            plane accepts losing it on a service whose only
  *                            declaration is a credential (it warns once)
+ *   forwarded_for            request — X-Forwarded-For, -Proto and -Host
+ *                            are rewritten on every request head; nothing in
+ *                            a response is touched
  *   a declared apikey_auth   request — the credential verdict and the
  *                            X-Api-Key strip happen before dispatch, on every
  *                            request. A backend's X-Api-Key is taken out of
@@ -51,6 +54,7 @@ typedef struct sockmap_gate_in {
   uint8_t pd_disagg_mode;  /* prefill/decode disaggregation */
   uint8_t ai_gw_mode;      /* AI-gateway admission on every request */
   uint8_t strips_api_key;  /* ai_security_should_strip_api_key(apikey_auth) */
+  uint8_t forwards_for;    /* the rule writes X-Forwarded-* on every request */
 } sockmap_gate_in_t;
 
 /* Which directions the service owns: own_req for client->backend bytes,
@@ -60,7 +64,7 @@ sockmap_gate_owned_dirs(const sockmap_gate_in_t *in, int *own_req, int *own_resp
 {
   int both = in->mcp_stateless || in->has_l7_policy || in->sse_mode || in->pd_disagg_mode;
 
-  *own_req = both || in->ai_gw_mode || in->strips_api_key;
+  *own_req = both || in->ai_gw_mode || in->strips_api_key || in->forwards_for;
   *own_resp = both;
 }
 

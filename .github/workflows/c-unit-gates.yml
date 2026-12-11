@@ -200,8 +200,11 @@ jobs:
       - name: A backend's X-Api-Key removed from the final head when interim heads precede it in one read, on a service that declares api_key_auth (never past a final head or a 101; from the source, ASan + UBSan)
         run: make -C common test_stripapikey
 
-      - name: "X-Forwarded-* on an HTTPS request, upgrade requests included; a body that says Connection: Upgrade or Transfer-Encoding: chunked changes nothing, and nothing past the read is looked at (from the source, ASan + UBSan)"
+      - name: "X-Forwarded-Proto and -Host on an HTTPS request, chunked and upgrade requests included; the body changes nothing and does not change, and nothing past the read is looked at (from the source, ASan + UBSan)"
         run: make -C common test_fwdinject
+
+      - name: A rule's X-Forwarded-For, -Proto and -Host on every request head of a buffer, pipelined ones included, no body byte changed (ASan + UBSan)
+        run: make -C common test_fwdfor
 
       - name: The SGLang oversize refusal carries the refusal mark (stage and request ID; from the source, ASan + UBSan)
         run: make -C common test_pdsgmark

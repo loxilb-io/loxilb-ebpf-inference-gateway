@@ -701,6 +701,7 @@ typedef struct proxy_epval {
   uint8_t  ai_gw_mode;             // 1=AI Gateway mode (auto-derived)
   uint8_t  hold_mode;              // enum sp_hold_mode: hold a client that half-closed after its request
   uint8_t  no_ep_status;           // SP_NO_EP_STATUS_*: the answer while the pool has no endpoints (sockproxy_no_ep.h)
+  uint8_t  forwarded_for;          // 1 = X-Forwarded-For/-Proto/-Host are the gateway's on every request (sockproxy_fwd_for.h)
   uint8_t  ppv2;                   // PROXY protocol v2 header on this rule's backend connections; set when the pool is created
   uint8_t  ai_objective_strict;    // 1 = a request naming an objective it may not use is refused 403
   uint8_t  apikey_auth;            // 0=unset, 1=required, 2=declared disabled, 3=jwt, 4=apikey-or-jwt (per-service policy, NOT derived)
@@ -2480,6 +2481,9 @@ struct proxy_arg {
   // Same hop: the answer while the rule has no endpoints, SP_NO_EP_STATUS_*
   // (sockproxy_no_ep.h).
   uint8_t  no_ep_status;
+  // Same hop: 1 = X-Forwarded-For, -Proto and -Host are written by the
+  // gateway on every request the rule takes (sockproxy_fwd_for.h).
+  uint8_t  forwarded_for;
   // Same hop: 1 = a request naming an objective it may not use is refused.
   uint8_t  ai_objective_strict;
   uint8_t  apikey_auth;            // 0=unset, 1=required, 2=declared disabled, 3=jwt, 4=apikey-or-jwt (per-service policy, NOT derived)

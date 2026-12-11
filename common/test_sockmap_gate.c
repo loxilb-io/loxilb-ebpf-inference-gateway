@@ -15,6 +15,8 @@
  *       "both" do not pair the request direction.
  *   T3  streaming, disaggregation and an attached L7 policy own both
  *       directions, alone and combined with a credential: nothing pairs.
+ *   T5  forwarded_for owns the request direction only: alone it pairs
+ *       "response" and nothing of the request direction.
  *   T4  the reduction keeps what the service does not own: "both" on a
  *       request-owning service pairs responses only, and an owned direction
  *       asked for on its own leaves the connection on the relay.
@@ -112,6 +114,14 @@ main(void)
   CHECK(own_req && own_resp, "modern MCP owns both directions");
   for (uint8_t mode = MODE_OFF; mode <= MODE_RESP; mode++)
     CHECK(reduce(&mcp, mode) == MODE_OFF, "modern MCP never pairs either direction");
+
+  printf("T5: forwarded_for owns the request direction only\n");
+  sockmap_gate_in_t fwd = { .forwards_for = 1 };
+  sockmap_gate_owned_dirs(&fwd, &own_req, &own_resp);
+  CHECK(own_req && !own_resp, "forwarded_for: request owned, response free");
+  CHECK(reduce(&fwd, MODE_RESP) == MODE_RESP, "forwarded_for: response pairs");
+  CHECK(reduce(&fwd, MODE_REQ) == MODE_OFF, "forwarded_for: request alone does not pair");
+  CHECK(reduce(&fwd, MODE_BOTH) == MODE_RESP, "forwarded_for: both pairs responses only");
 
   printf("T4: the reduction keeps the direction the service does not own\n");
   CHECK(reduce(&cred, MODE_BOTH) == MODE_RESP, "both on a credential service pairs responses only");

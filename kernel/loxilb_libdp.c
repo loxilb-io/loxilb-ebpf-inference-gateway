@@ -3217,6 +3217,7 @@ llb_conv_nat2proxy(void *k, void *v, struct proxy_ent *pent, struct proxy_arg *p
   pval->fc_expose_headers = dat->fc_expose_headers;
   pval->half_close_mode = dat->half_close_mode;
   pval->no_ep_status = dat->no_ep_status;
+  pval->forwarded_for = dat->forwarded_for;
   pval->ai_objective_strict = dat->ai_objective_strict;
   pval->ai_default_tokens = dat->ai_default_tokens;
   pval->fc_wake_policy = dat->fc_wake_policy;
