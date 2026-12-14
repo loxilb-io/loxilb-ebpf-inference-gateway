@@ -300,6 +300,9 @@ jobs:
       - name: Whether a keep-alive request may ride the backend leg its predecessor used
         run: make -C common test_ka
 
+      - name: Which idle backend connection is parked, and which request takes one (ASan + UBSan and TSan)
+        run: make -C common test_bepool
+
       - name: A client connection whose pool is gone is routed afresh or ended (ASan + UBSan)
         run: make -C common test_heldconn
 
