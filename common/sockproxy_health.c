@@ -1666,6 +1666,7 @@ check_draining_endpoints(void)
                                : (idle_elapsed > (time_t)idle_to_s);
 
         if (idle_to_s > 0 &&
+            pfe->odir == 0 &&               /* a client's clocks; a leg has none */
             pfe->sse_active == 0 &&         /* do not kill active SSE streams */
             /* a TLS handshake in progress has its own deadline (above) */
             !atomic_load_explicit(&pfe->tls_hs, memory_order_acquire) &&

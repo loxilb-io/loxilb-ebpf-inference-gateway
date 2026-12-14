@@ -1913,7 +1913,17 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
          * here (a TLS backend, the P/D machines, a caller that did not opt
          * in) keeps the synchronous connect. */
         ep_sel->ep_cfds[0].connect_pending = 0;
-        if (pfe && pfe->connect_async_ok && !ssl_ctx && !tepval->pd_disagg_enabled) {
+        /* An idle connection to this endpoint, parked on this worker, in
+         * place of a connect (sockproxy_be_pool.h). */
+        proxy_fd_ent_t *parked = proxy_bepool_take(pfe, tepval, epip, epport,
+                                                   (uint8_t)epprotocol, ssl_ctx);
+        ep_sel->ep_cfds[0].pooled = parked;
+        if (parked) {
+          ep_sel->ep_cfds[0].ep_cfd = parked->fd;
+          if (ssl) {
+            *ssl = parked->ssl;
+          }
+        } else if (pfe && pfe->connect_async_ok && !ssl_ctx && !tepval->pd_disagg_enabled) {
           ep_sel->ep_cfds[0].ep_cfd =
               proxy_setup_ep_connect_async(epip, epport, (uint8_t)epprotocol, pfe,
                                            pp2hdr, pp2len,
@@ -2189,7 +2199,7 @@ pd_failover_ok: /* NORMAL success path falls through this label too — the
         // connect still in flight has not succeeded yet: its writable event
         // records the outcome (a success here would reset the failure count
         // ahead of every refusal and the breaker could never trip).
-        if (!ep_sel->ep_cfds[0].connect_pending) {
+        if (!ep_sel->ep_cfds[0].connect_pending && !ep_sel->ep_cfds[0].pooled) {
           circuit_breaker_record_success(tepval, sel);
         }
 

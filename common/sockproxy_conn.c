@@ -1341,6 +1341,13 @@ pfe_recycle(proxy_fd_ent_t *pfe)
               (unsigned long)atomic_load_explicit(&pfe->gen, memory_order_relaxed));
     return;
   }
+  if (pfe->bepool_parked) {
+    /* Its worker takes a parked leg out of its table before the leg ends. */
+    log_error("[BE_POOL] parked entry freed off its worker: shell %p (fd=%d gen=%lu)",
+              (void *)pfe, pfe->fd,
+              (unsigned long)atomic_load_explicit(&pfe->gen, memory_order_relaxed));
+    pfe->bepool_parked = 0;
+  }
   /* Every connection's shell comes back here, whichever path tore it down,
    * so a hold is counted here exactly once. */
   sp_hold_retire(pfe);

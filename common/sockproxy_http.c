@@ -88,6 +88,7 @@
 #include "sockproxy_h2.h"
 #include "sockproxy_teardown_settle.h"
 #include "sockproxy_ka_leg.h"
+#include "sockproxy_be_pool.h"
 #include "sockproxy_held_conn.h"
 #include "sockproxy_hc.h"         /* half-close observation hooks */
 #include "sockproxy_hold.h"       /* half-close hold: sp_notify_arm */
@@ -5690,10 +5691,12 @@ qos_resume_reader(int fd, proxy_fd_ent_t *pfe)
  * only the timeout branch — under sustained event load poll never times out,
  * and parked fds must not starve); the CAS on qos_last_tick_ns elects one
  * refiller per quantum, so the common case is a single atomic load. */
+static void proxy_bepool_sweep(int thread);
+
 void
 proxy_qos_tick(int thread)
 {
-  (void)thread;
+  proxy_bepool_sweep(thread);   /* each worker its own table: before the election below */
   sp_pd_refusal_tick();
   proxy_map_ent_t *ent;
 
@@ -6815,16 +6818,297 @@ pd_cleanup(proxy_fd_ent_t *fd_ent)
   fd_ent->pd_sg_room = 0;
 }
 
-/* proxy_release_fd_ctx moved to sockproxy_conn.c */
+/* ---- the shared pool of idle backend connections ---------------------------
+ *
+ * The rule and the table are sockproxy_be_pool.h; this is the proxy's side:
+ * the values the rule is asked with, and what is done to a leg. Everything
+ * here runs on the relay worker that owns the leg, and nothing here is
+ * reached while the pool is off but the one test of the switch. */
+static bepool_cfg_t g_bepool;
+static bepool_tbl_t g_bepool_tbls[PROXY_MAX_THREADS];
+
+void
+proxy_bepool_init(void)
+{
+  static const char *const names[3] = { "LLB_BACKEND_POOL", "LLB_BACKEND_POOL_IDLE_MS",
+                                        "LLB_BACKEND_POOL_MAX_IDLE" };
+  const char *v[3];
+  int bad;
+
+  for (int i = 0; i < 3; i++) {
+    v[i] = getenv(names[i]);
+  }
+  bepool_cfg_read(&g_bepool, v[0], v[1], v[2]);
+  bad = bepool_cfg_refused(v[0], v[1], v[2]);
+  for (int i = 0; i < 3; i++) {
+    if (bad & (1 << i)) {
+      log_warn("[BE_POOL] %s=%s is not accepted: the default applies", names[i], v[i]);
+    }
+  }
+  log_info("[BE_POOL] backend connection pool %s, idle time %u ms, at most %u idle per endpoint "
+           "and worker", g_bepool.on ? "on" : "off", g_bepool.idle_ms, g_bepool.max_idle);
+}
 
 static void
-proxy_release_rfd_ctx(proxy_fd_ent_t *pfe)
+proxy_bepool_kind(bepool_kind_t *k, const proxy_fd_ent_t *client, const proxy_epval_t *pool,
+                  uint8_t protocol)
+{
+  const proxy_map_ent_t *ent = client->head;
+  const proxy_epval_t *pool0 = sp_pool_first(ent);
+
+  memset(k, 0, sizeof(*k));
+  if (!pool) {
+    return;   /* no pool on record: not TCP, so never pooled */
+  }
+  k->tcp = protocol == IPPROTO_TCP;
+  k->pd = pool->pd_disagg_enabled != 0;
+  k->epp = pool->epp_mode != EPP_MODE_OFF;
+  k->mcp = pool->mcp_stateless || (pool0 && pool0->mcp_stateless);
+  k->ppv2 = pool->ppv2 != 0;
+  k->sockmap = pool->sockmap_en || ent->val.sockmap_en;
+  k->l7_policy = l7_policy_on(ent);
+  k->client_h2 = client->h2_session != NULL;
+}
+
+/* The end of a leg that has no client: what a release does to a leg. Its
+ * worker finishes the teardown from the eviction this asks for. */
+static void
+proxy_bepool_end_leg(proxy_fd_ent_t *leg)
+{
+  leg->bepool_parked = 0;
+  PROXY_ENT_LOCK(leg);
+  proxy_release_fd_ctx(leg, 0);
+  notify_delete_ent(proxy_struct->ns, leg->fd, 1);
+  PROXY_ENT_UNLOCK(leg);
+}
+
+/* A parked leg leaving on its own worker: out of the table first. From any
+ * other thread the table is not touched and the mark stays, which the
+ * shell's recycle reports. */
+static void
+proxy_bepool_forget(proxy_fd_ent_t *leg)
+{
+  bepool_tbl_t *t = bepool_tbl_of(g_bepool_tbls, proxy_num_workers(), notify_worker_id());
+
+  if (t && bepool_del(t, leg->bepool_xip, leg->bepool_xport, leg)) {
+    leg->bepool_parked = 0;
+  }
+}
+
+int
+proxy_bepool_parked_event(proxy_fd_ent_t *leg)
+{
+  proxy_bepool_forget(leg);
+  proxy_bepool_end_leg(leg);
+  return 0;
+}
+
+static int
+proxy_bepool_leg_current(const proxy_fd_ent_t *leg, uint64_t gen)
+{
+  return bepool_node_current(gen, atomic_load_explicit(&((proxy_fd_ent_t *)leg)->gen,
+                                                       memory_order_acquire),
+                             leg->bepool_parked);
+}
+
+/* What the relay and the answer path mark and count on a leg per client: a
+ * leg taken for another client starts as a new one does. */
+static void
+proxy_bepool_leg_reset(proxy_fd_ent_t *leg)
+{
+  leg->is_chunked_response = 0;
+  leg->leg_rx_seen = 0;
+  leg->nrb = leg->nrp = 0;
+  leg->ntb = leg->ntp = 0;
+}
+
+proxy_fd_ent_t *
+proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, uint32_t xip, uint16_t xport,
+                  uint8_t protocol, void *ssl_ctx)
+{
+  bepool_take_ctx_t c;
+  bepool_tbl_t *t;
+  proxy_fd_ent_t *leg;
+  uint64_t gen = 0;
+
+  if (!g_bepool.on || !client || !client->head) {
+    return NULL;
+  }
+  memset(&c, 0, sizeof(c));
+  c.on = 1;
+  c.worker = notify_worker_id();
+  c.client_shard = notify_ent_thr(proxy_struct->ns, client->fd);
+  c.n_workers = proxy_num_workers();
+  proxy_bepool_kind(&c.kind, client, pool, protocol);
+  if (client->odir || bepool_may_take(&c) != BEPOOL_OK) {
+    return NULL;
+  }
+  t = bepool_tbl_of(g_bepool_tbls, c.n_workers, c.worker);
+  while ((leg = bepool_get(t, xip, xport, client->head, pool, ssl_ctx, &gen))) {
+    char byte;
+    int alive;
+
+    if (!proxy_bepool_leg_current(leg, gen)) {
+      log_error("[BE_POOL] stale node dropped at take (fd=%d)", leg->fd);
+      continue;
+    }
+    do {
+      ssize_t got = recv(leg->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+
+      alive = bepool_peek_class(got, errno);
+    } while (alive == BEPOOL_PEEK_RETRY);
+    if (alive == BEPOOL_PEEK_ALIVE && !(leg->ssl && SSL_pending((SSL *)leg->ssl))) {
+      leg->bepool_parked = 0;
+      proxy_bepool_leg_reset(leg);
+      return leg;
+    }
+    proxy_bepool_end_leg(leg);
+  }
+  return NULL;
+}
+
+/* Park the leg a client is letting go, if the rule allows it at this site. */
+static int
+proxy_bepool_park(proxy_fd_ent_t *client, proxy_fd_ent_t *leg, const bepool_why_t *why)
+{
+  proxy_map_ent_t *ent = client->head;
+  proxy_epval_t *pool;
+  bepool_park_ctx_t c;
+  bepool_tbl_t *t;
+
+  if (!g_bepool.on || client->odir || !ent) {
+    return 0;
+  }
+  /* The leg's lock from the first read of it to the mark, as a release. */
+  PROXY_ENT_LOCK(leg);
+  pool = leg->bepool_epv;
+  memset(&c, 0, sizeof(c));
+  c.on = 1;
+  c.why = *why;
+  c.worker = notify_worker_id();
+  c.leg_shard = notify_ent_thr(proxy_struct->ns, leg->fd);
+  c.n_workers = proxy_num_workers();
+  proxy_bepool_kind(&c.kind, client, pool, leg->bepool_proto);
+  c.pd_phase = client->pd_phase != PD_PHASE_NONE;
+  c.pd_decode_leg = leg->is_pd_decode_backend != 0;
+  c.pd_drain_leg = leg->pd_sg_drain != 0;
+  c.pp2_sent = leg->connect_pp2_len != 0;
+  c.peer_map = leg->peer_map_pair_installed || leg->peer_map_req_installed ||
+               leg->peer_map_resp_installed || leg->peer_map_req_verdict ||
+               leg->peer_map_resp_verdict || leg->peer_map_req_pending;
+  c.be_h2 = leg->backend_h2_session != NULL;
+  c.ep_num_set = leg->ep_num != -1;
+  c.learning = leg->needs_session_learning || leg->learn_epv != NULL;
+  c.multi_leg = client->n_rfd > 1;
+  c.framing_v2 = pd_framing_v2_on() != 0;
+  c.creq_open = client->creq_blk.open != 0;
+  c.cresp_open = client->cresp_blk.open != 0;
+  c.cresp_in_msg = atomic_load_explicit(&client->cresp_in_msg, memory_order_relaxed) != 0;
+  c.cresp_answer_open = atomic_load_explicit(&client->cresp_answer_open, memory_order_relaxed) != 0;
+  c.creq_not_http = client->creq_not_http != 0;
+  c.creq_framing_lost = atomic_load_explicit(&client->creq_framing_lost, memory_order_relaxed) != 0;
+  c.cresp_unframed = atomic_load_explicit(&client->cresp_unframed, memory_order_relaxed) != 0;
+  c.cresp_eof_ended = atomic_load_explicit(&client->cresp_eof_ended, memory_order_relaxed) != 0;
+  c.upgrade = atomic_load_explicit(&client->h1_upgrade_asked, memory_order_relaxed) != 0;
+  c.forwarded = atomic_load_explicit(&client->cresp_forwarded, memory_order_relaxed);
+  c.completed = atomic_load_explicit(&client->cresp_completed, memory_order_relaxed);
+  c.creq_ka = client->creq_ka;
+  c.creq_ka_prev = client->creq_ka_prev;
+  c.cresp_ka = client->cresp_ka;
+  c.fd_open = leg->fd > 0;
+  c.connect_pending = leg->connect_pending != 0;
+  c.cache = leg->cache_count != 0;
+  c.peer_eof = leg->peer_eof != 0;
+  c.ssl_err = leg->ssl_err != 0;
+  c.read_paused = leg->read_paused != 0;
+  c.defer_close = leg->defer_close_ms != 0;
+  c.eof_held = sp_eof_held(client) != 0;
+  c.rcv_off = leg->rcv_off != 0;
+  c.parsed_off = leg->parsed_off != 0;
+  c.cache_draining = leg->cache_draining != 0;
+  c.pool_unlinked = !pool || sp_pool_is_unlinked(pool);
+  c.tls_stale = proxy_leg_tls_stale(ent, leg) != 0;
+  c.leg_reqs = leg->bepool_reqs;
+  c.leg_base = leg->bepool_base;
+  t = bepool_tbl_of(g_bepool_tbls, c.n_workers, c.worker);
+  c.addr_idle = t ? bepool_addr_idle(t, leg->bepool_xip, leg->bepool_xport) : 0;
+  c.max_idle = g_bepool.max_idle;
+  if (!leg->odir || bepool_may_park(&c) != BEPOOL_OK ||
+      bepool_put(t, g_bepool.max_idle, leg->bepool_xip, leg->bepool_xport, ent, pool,
+                 leg->ssl ? (void *)SSL_get_SSL_CTX((SSL *)leg->ssl) : NULL, leg,
+                 atomic_load_explicit(&leg->gen, memory_order_acquire), proxy_mono_ms())) {
+    PROXY_ENT_UNLOCK(leg);
+    return 0;
+  }
+  leg->bepool_reqs = bepool_leg_reqs_now(&c);
+  leg->bepool_parked = 1;
+  for (int j = 0; j < leg->n_rfd && j < MAX_PROXY_EP; j++) {
+    leg->rfd_ent[j] = NULL;
+    leg->rfd[j] = -1;
+  }
+  leg->n_rfd = 0;
+  PROXY_ENT_UNLOCK(leg);
+  return 1;
+}
+
+static int
+proxy_bepool_node_dead(const bepool_node_t *n, void *arg)
+{
+  const proxy_fd_ent_t *leg = n->leg;
+  const proxy_map_ent_t *ent = n->ment;
+
+  (void)arg;
+  /* A leg that is no longer current may have left its listener: nothing of
+   * the node but the leg's own shell is read then. */
+  return !proxy_bepool_leg_current(leg, n->gen) || ent->val.sched_free ||
+         sp_pool_is_unlinked((const proxy_epval_t *)n->pool) || proxy_leg_tls_stale(ent, leg);
+}
+
+static void
+proxy_bepool_evict(void *p, uint64_t gen, void *arg)
+{
+  proxy_fd_ent_t *leg = p;
+
+  (void)arg;
+  if (proxy_bepool_leg_current(leg, gen)) {
+    proxy_bepool_end_leg(leg);
+  } else {
+    log_error("[BE_POOL] stale node dropped at the sweep (fd=%d)", leg->fd);
+  }
+}
+
+/* The worker's sweep of its own table, from its tick. */
+static void
+proxy_bepool_sweep(int thread)
+{
+  bepool_tbl_t *t;
+
+  if (!g_bepool.on || !(t = bepool_tbl_of(g_bepool_tbls, proxy_num_workers(), thread))) {
+    return;
+  }
+  (void)bepool_sweep(t, g_bepool.idle_ms, proxy_mono_ms(), proxy_bepool_node_dead,
+                     proxy_bepool_evict, NULL);
+}
+
+/* proxy_release_fd_ctx moved to sockproxy_conn.c */
+
+/* Let the legs of an entry go. `why` is NULL for every caller but the two
+ * that may park a client's leg (sockproxy_be_pool.h): then the leg is closed,
+ * as it always was. */
+static void
+proxy_release_rfd_why(proxy_fd_ent_t *pfe, const bepool_why_t *why)
 {
   proxy_fd_ent_t *fd_ent;
   int n = 0;
 
   for (int i = 0; n < pfe->n_rfd && i < MAX_PROXY_EP; i++) {
     fd_ent = pfe->rfd_ent[i];
+    if (fd_ent && why && proxy_bepool_park(pfe, fd_ent, why)) {
+      pfe->rfd_ent[i] = NULL;
+      pfe->rfd[i] = -1;
+      n++;
+      continue;
+    }
     if (fd_ent) {
       PROXY_ENT_LOCK(fd_ent);
       log_trace("sockproxy rfd %d release", fd_ent->fd);
@@ -6857,6 +7141,12 @@ proxy_release_rfd_ctx(proxy_fd_ent_t *pfe)
     pfe->rfd[i] = -1;
   }
   pfe->n_rfd = 0;
+}
+
+static void
+proxy_release_rfd_ctx(proxy_fd_ent_t *pfe)
+{
+  proxy_release_rfd_why(pfe, NULL);
 }
 
 /* ---------------------------------------------------------------------------
@@ -7307,6 +7597,11 @@ proxy_pdestroy(void *priv)
    * left to meet the next leg's. Before PROXY_LOCK, with nothing held,
    * like the three calls that follow. */
   proxy_resp_head_backend_end(pfe);
+
+  /* A parked leg ending by a hang-up, which no read announces. */
+  if (pfe && pfe->bepool_parked) {
+    proxy_bepool_forget(pfe);
+  }
 
   /* A fatal HUP can bypass the read/EOF path. Refuse only this unfinished
    * bridge stream before entering PROXY_LOCK: framing and stream settling
@@ -7849,7 +8144,9 @@ proxy_pdestroy(void *priv)
           }
         }
       }
-      proxy_release_rfd_ctx(pfe);
+      /* A client that ends lets its leg go to the pool, if the rule holds. */
+      static const bepool_why_t client_end = { .site = BEPOOL_AT_CLIENT_END };
+      proxy_release_rfd_why(pfe, pfe->odir == 0 ? &client_end : NULL);
     }
     proxy_release_fd_ctx(pfe, 1);
     PROXY_ENT_UNLOCK(pfe);
@@ -9863,7 +10160,7 @@ mtls_validate_client_cn(SSL *ssl, proxy_fd_ent_t *pfe, proxy_epval_t *tepval)
 static void
 setup_proxy_leg_accel(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe,
                       proxy_fd_ent_t *npfe2, proxy_map_ent_t *ent,
-                      proxy_epval_t *tepval, int protocol, int epprotocol)
+                      proxy_epval_t *tepval, int protocol, int epprotocol, int taken)
 {
   int ep_cfd = npfe2->fd;
   void *ssl = npfe2->ssl;
@@ -9921,7 +10218,8 @@ setup_proxy_leg_accel(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe,
       }
 
       // Try to enable kTLS on backend side
-      if (ktls_try_offload(ssl, ep_cfd, 1 /* client side */) == 0) {
+      /* a leg from the pool was offered at its dial: only its state is read */
+      if (!taken && ktls_try_offload(ssl, ep_cfd, 1 /* client side */) == 0) {
         ktls_backend_enabled = 1;
       } else if (ktls_is_active(ep_cfd)) {
         ktls_backend_enabled = 1;
@@ -10229,6 +10527,7 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     int ep_cfd = ep_sel.ep_cfds[j].ep_cfd;
     int ep_num = ep_sel.ep_cfds[j].ep_num;
     int connecting = ep_sel.ep_cfds[j].connect_pending;
+    proxy_fd_ent_t *parked = ep_sel.ep_cfds[j].pooled;   /* taken from the pool: its shell is the leg's */
     if (ep_cfd < 0) {
       assert(0);
     }
@@ -10281,7 +10580,9 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
         (void)SSL_shutdown(pfe->ssl);
       }
       proxy_destroy_eps(pfe->fd, &ep_sel);
-      if (ssl) {
+      if (parked) {
+        proxy_bepool_end_leg(parked);
+      } else if (ssl) {
         SSL_shutdown(ssl);
       }
 
@@ -10306,10 +10607,20 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
 
     /* D2 root fix: pooled pfe shell. A leg still connecting takes it without
      * the receive buffer, which is attached when the handshake completes. */
-    npfe2 = connecting ? pfe_alloc_bare() : pfe_alloc();
+    npfe2 = parked ? parked : connecting ? pfe_alloc_bare() : pfe_alloc();
     assert(npfe2);
     npfe2->stype = PROXY_SOCK_ACTIVE;
     npfe2->fd = ep_cfd;
+    if (g_bepool.on && tepval && ep_num >= 0 && ep_num < tepval->n_eps) {
+      /* What the pool's rule asks of a leg when its client lets it go. A leg
+       * from the pool is on its rule's list: these, then its client, then
+       * the count (n_rfd) that lets a walk follow the pointer. */
+      npfe2->bepool_xip = tepval->eps[ep_num].xip;
+      npfe2->bepool_xport = tepval->eps[ep_num].xport;
+      npfe2->bepool_proto = (uint8_t)tepval->eps[ep_num].protocol;
+      npfe2->bepool_base = atomic_load_explicit(&npfe1->cresp_completed, memory_order_relaxed);
+      sp_pool_hold(&npfe2->bepool_epv, tepval);
+    }
     npfe2->rfd[0] = npfe1->fd;
     npfe2->rfd_ent[0] = npfe1;
     npfe2->seltype = seltype;
@@ -10396,14 +10707,17 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
       npfe2->connect_start_ms = proxy_mono_ms();
       proxy_connect_pending_mark(npfe2);
     } else {
-      setup_proxy_leg_accel(key, rkey, pfe, npfe2, ent, tepval, protocol, epprotocol);
+      setup_proxy_leg_accel(key, rkey, pfe, npfe2, ent, tepval, protocol, epprotocol,
+                            parked != NULL);
     }
 
-    proxy_conn_list_add(ent, npfe2, "backend");
-    /* In use before the notifier can hand the leg's first event, and with it
-     * a teardown, to its worker: a release that finds the count at zero
-     * neither frees nor unlinks. */
-    npfe2->used++;
+    if (!parked) {
+      proxy_conn_list_add(ent, npfe2, "backend");
+      /* In use before the notifier can hand the leg's first event, and with
+       * it a teardown, to its worker: a release that finds the count at zero
+       * neither frees nor unlinks. */
+      npfe2->used++;
+    }
 
     npfe1->_id = rid;
     npfe1->ep_num = ep_num;  // P1.3: Store endpoint number for load decrement
@@ -10412,7 +10726,8 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     npfe1->rfd_ent[npfe1->n_rfd] = npfe2;
     npfe1->n_rfd++;
 
-    for (retry = 0; retry < PROXY_MAPFD_RETRIES; retry++) {
+    /* A leg from the pool is registered already, on this worker. */
+    for (retry = 0; !parked && retry < PROXY_MAPFD_RETRIES; retry++) {
       /* Option A: pin the backend fd to the CLIENT fd's (npfe1) notify
        * worker so both legs of this connection serialize on one thread (prevents
        * the cross-thread pfe use-after-free wedge). Not P/D-specific — covers
@@ -12707,6 +13022,8 @@ creq_on_message_complete(llhttp_t *parser)
     return 0;
   }
   creq_block_msg_done(&pfe->creq_blk);
+  pfe->creq_ka_prev = pfe->creq_ka;
+  pfe->creq_ka = llhttp_should_keep_alive(parser) != 0;
   atomic_store_explicit(&pfe->creq_framing_lost, 0, memory_order_relaxed);
   atomic_fetch_add_explicit(&pfe->cresp_forwarded, 1, memory_order_relaxed);
   /* A response to HEAD carries no body however its Content-Length reads, and
@@ -13056,6 +13373,7 @@ cresp_on_message_complete(llhttp_t *parser)
      * before admitting the client's next request; the framer holds its lock. */
     if (pfe->mcp_capture) fc_permit_release(&pfe->fc);
     atomic_store_explicit(&pfe->mcp_inflight, 0, memory_order_release);
+    pfe->cresp_ka = llhttp_should_keep_alive(parser) != 0;
     atomic_fetch_add_explicit(&pfe->cresp_completed, 1, memory_order_relaxed);
     atomic_store_explicit(&pfe->cresp_unframed, 0, memory_order_relaxed);
     hc_resp_done(pfe);
@@ -14996,7 +15314,7 @@ proxy_backend_connect_event(int fd, proxy_fd_ent_t *pfe, int type)
   if (epv && client->ep_num >= 0 && client->ep_num < epv->n_eps) {
     circuit_breaker_record_success(epv, client->ep_num);
   }
-  setup_proxy_leg_accel(&key, &rkey, client, pfe, ent, epv, protocol, epprotocol);
+  setup_proxy_leg_accel(&key, &rkey, client, pfe, ent, epv, protocol, epprotocol, 0);
 
   /* Relay events from here on; same priv, so the mask is updated in place. */
   sp_notify_arm(proxy_struct->ns, fd, NOTI_TYPE_IN | NOTI_TYPE_HUP, pfe, pfe->gen);
@@ -16364,7 +16682,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                          "before re-selecting", pfe->fd, pfe->rfd[0],
                          pfe->ep_num, ka_l7 == KA_L7_RELEASE ? "l7 route members" :
                          ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
-                proxy_release_rfd_ctx(pfe);
+                /* The reason as the gate found it; the pool's rule reads it. */
+                const bepool_why_t at_gate = { .site = BEPOOL_AT_GATE, .ka_reason = ka_reason,
+                                               .ka_radix = ka_radix, .ka_l7 = ka_l7 };
+                proxy_release_rfd_why(pfe, &at_gate);
               }
             }
 

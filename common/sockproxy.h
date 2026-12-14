@@ -1388,6 +1388,22 @@ struct proxy_fd_ent {
   void *learn_epv;
   proxy_h2_session_t *h2_session;  // HTTP/2 session context (NULL for HTTP/1.1)
   void *backend_h2_session;        // Backend HTTP/2 session (for backend connections only)
+  /* The shared pool of idle backend connections (sockproxy_be_pool.h); each
+   * written by the entry's own worker only. On a client: llhttp's keep-alive
+   * of the last request framed, of the one before it, and of the last
+   * answer. On a leg: the endpoint and the pool it was dialled for (held),
+   * the requests it carried up to its last take, its client's answer count
+   * when that client got it, and whether it is parked in its worker's table. */
+  uint8_t  creq_ka;
+  uint8_t  creq_ka_prev;
+  uint8_t  cresp_ka;
+  uint8_t  bepool_parked;
+  uint8_t  bepool_proto;
+  uint16_t bepool_xport;
+  uint32_t bepool_xip;
+  uint32_t bepool_reqs;
+  uint32_t bepool_base;
+  void *bepool_epv;
   /* Why an HTTP/2 client connection ended, for the one line its teardown
    * logs (proxy_h2_client_end_log): the first cause recorded wins. The leg
    * fields name the backend connection that caused it, for SP_H2_END_LEG.
@@ -2727,6 +2743,14 @@ int proxy_sockmap_drop_accel(struct proxy_ent *key);
 
 /* Deferred teardown bookkeeping (see proxy_fd_ent_t.defer_close_ms). */
 uint64_t proxy_mono_ms(void);
+
+/* The shared pool of idle backend connections (sockproxy_be_pool.h): the
+ * three variables read at start; a parked leg for this client's request to
+ * this endpoint, or NULL (the caller dials); an event on a parked leg. */
+void proxy_bepool_init(void);
+proxy_fd_ent_t *proxy_bepool_take(proxy_fd_ent_t *client, struct proxy_epval *pool, uint32_t xip,
+                                  uint16_t xport, uint8_t protocol, void *ssl_ctx);
+int proxy_bepool_parked_event(proxy_fd_ent_t *leg);
 
 /* Record why an HTTP/2 client connection is ending (sockproxy_h2.c): the
  * first cause wins; `err` is an errno or 0; `leg` is the backend connection
