@@ -1352,6 +1352,25 @@ test_ka_leg: test_ka_leg.c sockproxy_ka_leg.h
 test_ka: test_ka_leg
 	./test_ka_leg
 
+# The shared pool of idle backend connections: which leg is parked, which
+# request takes one, and the per-worker table. Header-only and standalone.
+BEPOOL_DEPS := test_be_pool.c sockproxy_be_pool.h sockproxy_ka_leg.h
+test_be_pool: $(BEPOOL_DEPS)
+	$(CC) -Wall -Wextra -Werror -o $@ $< -I. -pthread
+
+test_be_pool_asan: $(BEPOOL_DEPS)
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-o $@ $< -I. -pthread
+
+test_be_pool_tsan: $(BEPOOL_DEPS)
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=thread -o $@ $< -I. -pthread
+
+.PHONY: test_bepool
+test_bepool: test_be_pool test_be_pool_asan test_be_pool_tsan
+	./test_be_pool
+	./test_be_pool_asan
+	./test_be_pool_tsan
+
 # A client connection whose pool is gone (its rule deleted, or replaced by one
 # with a new pool, while the listener keeps the connection): what its next
 # read does, when a connection marked to end has been answered, and when the
