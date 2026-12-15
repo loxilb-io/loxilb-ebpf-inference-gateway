@@ -391,6 +391,36 @@ sp_route_hostless(const proxy_map_ent_t *ent, const char *model,
   return SP_HOSTLESS_MODEL;
 }
 
+/* HTTP/1.1 keep-alive: 1 when a request on this listener can be routed to
+ * another rule than the request before it, or to none. That is so when the
+ * listener has more than one rule, or when its one rule names a host, a path
+ * or a model. A listener whose one rule takes every request (its pool's key is
+ * empty, or the listener's own "<VIP>:<port>", which a rule without a host is
+ * given in llb_conv_nat2proxy) answers 0: its later requests ride the kept
+ * leg unread, as they always have. A rule whose path is "/" is counted as
+ * routing. Declared where it is used (sockproxy_http.c, test_model_routing.c)
+ * rather than in sockproxy_routing.h. */
+int
+sp_listener_routes_by_request(const proxy_map_ent_t *node)
+{
+  const sp_pool_index_t *ix = sp_pool_index(node);
+  char ab[INET_ADDRSTRLEN];
+  char self[64];
+  const char *key;
+
+  if (!ix || ix->n == 0)
+    return 0;          /* no rule: the held arm routes the next request */
+  if (ix->n > 1)
+    return 1;
+  key = ix->first->ephash_key;
+  if (key[0] == '\0')
+    return 0;
+  if (!inet_ntop(AF_INET, &node->key.xip, ab, sizeof(ab)))
+    return 1;
+  snprintf(self, sizeof(self), "%s:%u", ab, ntohs(node->key.xport));
+  return strcmp(key, self) != 0;
+}
+
 /* A pool reads the body when its rule names a model (the key's third field;
  * a path that holds '|' reads as one, so such a listener goes on reading) or
  * routes, checks or balances by the body. One such pool decides for the

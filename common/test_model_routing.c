@@ -10,6 +10,9 @@
 #include "sockproxy_routing.h"
 #include "sockproxy_radix_cfg.h"
 
+/* sockproxy_routing.c; declared where it is used, not in sockproxy_routing.h. */
+int sp_listener_routes_by_request(const proxy_map_ent_t *node);
+
 static void
 add_pool(proxy_map_ent_t *service, proxy_epval_t *pool, const char *key,
          uint32_t id)
@@ -507,9 +510,58 @@ test_listener_reads_body(void)
   assert(sp_pool_index_publish(&three) == 0);
 }
 
+/* HTTP/1.1 keep-alive: a listener routes each request when a request can
+ * reach another rule than the one before it, or none. One rule that takes
+ * every request (no host, path or model: its key is the listener itself, or
+ * empty) does not; every other listener does. */
+static void
+test_listener_routes_by_request(void)
+{
+  proxy_map_ent_t service = {0};
+  proxy_epval_t a, b;
+
+  inet_pton(AF_INET, "10.0.0.1", &service.key.xip);
+  service.key.xport = htons(8080);
+
+  assert(sp_listener_routes_by_request(&service) == 0);      /* no rule */
+  add_pool(&service, &a, "10.0.0.1:8080", 1);
+  assert(sp_listener_routes_by_request(&service) == 0);      /* the listener's own key */
+  del_pool(&service, &a);
+  add_pool(&service, &a, "", 2);
+  assert(sp_listener_routes_by_request(&service) == 0);      /* the empty key */
+  del_pool(&service, &a);
+  add_pool(&service, &a, "10.0.0.1:8080|/a", 3);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* a path */
+  del_pool(&service, &a);
+  add_pool(&service, &a, "10.0.0.1:8080|/", 4);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* "/" counts as routing */
+  del_pool(&service, &a);
+  add_pool(&service, &a, "a.example", 5);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* a host */
+  del_pool(&service, &a);
+  add_pool(&service, &a, "10.0.0.1:8080||model-a", 6);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* a model */
+  del_pool(&service, &a);
+  add_pool(&service, &a, "10.0.0.2:8080", 7);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* another listener's key */
+  del_pool(&service, &a);
+  service.key.xport = htons(8081);
+  add_pool(&service, &a, "10.0.0.1:8080", 8);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* another port's key */
+  del_pool(&service, &a);
+  service.key.xport = htons(8080);
+  add_pool(&service, &a, "10.0.0.1:8080", 9);
+  add_pool(&service, &b, "", 10);
+  assert(sp_listener_routes_by_request(&service) == 1);      /* two rules */
+  del_pool(&service, &b);
+  assert(sp_listener_routes_by_request(&service) == 0);      /* back to one */
+  del_pool(&service, &a);
+}
+
 int
 main(void)
 {
+  test_listener_routes_by_request();
   test_listener_reads_body();
   test_hostless_route();
   test_exact_path_does_not_match_children();
