@@ -144,6 +144,8 @@ typedef struct {
   int client_shard;    /* notify_ent_thr(client fd) */
   int n_workers;       /* proxy_num_workers() */
   bepool_kind_t kind;
+  uint8_t creq_not_http;   /* client: its stream is relayed as bytes, not as requests */
+  uint8_t cb_not_closed;   /* the endpoint's circuit breaker is on and not closed */
 } bepool_take_ctx_t;
 
 static inline int
@@ -155,7 +157,11 @@ bepool_may_take(const bepool_take_ctx_t *c)
   if (!bepool_worker_ok(c->worker, c->client_shard, c->n_workers)) {
     return BEPOOL_WORKER;
   }
-  return bepool_kind_ok(&c->kind) ? BEPOOL_OK : BEPOOL_KIND;
+  if (!bepool_kind_ok(&c->kind) || c->creq_not_http) {
+    return BEPOOL_KIND;
+  }
+  /* A breaker that is not closed counts connects: a probe opens its own. */
+  return c->cb_not_closed ? BEPOOL_BUSY : BEPOOL_OK;
 }
 
 /* A client and its leg at the moment the client lets the leg go, reduced to

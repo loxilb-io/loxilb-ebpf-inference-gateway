@@ -183,6 +183,7 @@ sp_pool_release_conn(proxy_fd_ent_t *pfe)
 {
   sp_pool_hold(&pfe->epv, NULL);
   sp_pool_hold(&pfe->learn_epv, NULL);
+  sp_pool_hold(&pfe->bepool_epv, NULL);
   fc_permit_unbind(&pfe->fc);
 }
 

@@ -235,6 +235,11 @@ proxy_notifier(int fd, notify_type_t type, void *priv, uint64_t gen)
     return proxy_backend_connect_event(fd, pfe, (int)type);
   }
 
+  /* A parked leg has no client: whatever it says ends it. */
+  if (pfe->bepool_parked) {
+    return proxy_bepool_parked_event(pfe);
+  }
+
   // Periodic session cleanup
   time_t now = time(NULL);
   if ((now - proxy_struct->last_session_cleanup) > PROXY_SESSION_CLEANUP_INTERVAL) {
@@ -766,6 +771,7 @@ proxy_main(sockmap_cb_t sockmap_cb, peer_map_cb_t peer_map_cb,
     log_info("allocator: mmap threshold pinned at %ld bytes", mmap_thr);
   }
   proxy_rcvbuf_cache_setup(getenv(RCVBUF_CACHE_ENV));
+  proxy_bepool_init();
 
   cbs.notify = proxy_notifier;
   cbs.pdestroy = proxy_pdestroy;

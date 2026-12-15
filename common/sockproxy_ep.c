@@ -1319,8 +1319,8 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
                 return PD_SETUP_KEPT;
               if (gate != 0)
                 return -1;
-              int fd = proxy_setup_ep_connect(tepval->eps[sel].xip,
-                  tepval->eps[sel].xport, tepval->eps[sel].protocol,
+              proxy_ent_t md_ep = tepval->eps[sel];   /* one read: connected to and recorded */
+              int fd = proxy_setup_ep_connect(md_ep.xip, md_ep.xport, md_ep.protocol,
                   ssl_ctx, ssl, pfe, pp2hdr, pp2len);
               if (fd < 0) {
                 fc_release_role(&pfe->fc, FC_ROLE_NORMAL);
@@ -1329,6 +1329,7 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
               }
               chwbl_inc_runtime(tepval, sel);
               ep_sel->ep_cfds[0].ep_cfd = fd;
+              ep_sel->ep_cfds[0].addr = md_ep;
               ep_sel->ep_cfds[0].connect_pending = 0;
               goto pd_failover_ok;
             }
@@ -1913,7 +1914,20 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
          * here (a TLS backend, the P/D machines, a caller that did not opt
          * in) keeps the synchronous connect. */
         ep_sel->ep_cfds[0].connect_pending = 0;
-        if (pfe && pfe->connect_async_ok && !ssl_ctx && !tepval->pd_disagg_enabled) {
+        /* An idle connection to this endpoint, parked on this worker, in
+         * place of a connect (sockproxy_be_pool.h). */
+        proxy_fd_ent_t *parked = proxy_bepool_take(pfe, tepval, sel, epip, epport,
+                                                   (uint8_t)epprotocol, ssl_ctx);
+        ep_sel->ep_cfds[0].addr.xip = epip;
+        ep_sel->ep_cfds[0].addr.xport = epport;
+        ep_sel->ep_cfds[0].addr.protocol = (uint8_t)epprotocol;
+        ep_sel->ep_cfds[0].pooled = parked;
+        if (parked) {
+          ep_sel->ep_cfds[0].ep_cfd = parked->fd;
+          if (ssl) {
+            *ssl = parked->ssl;
+          }
+        } else if (pfe && pfe->connect_async_ok && !ssl_ctx && !tepval->pd_disagg_enabled) {
           ep_sel->ep_cfds[0].ep_cfd =
               proxy_setup_ep_connect_async(epip, epport, (uint8_t)epprotocol, pfe,
                                            pp2hdr, pp2len,
@@ -2124,16 +2138,15 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
               }
               if (tepval->mcp_stateless)
                 pfe->mcp_retry_excluded |= UINT32_C(1) << cand;
+              proxy_ent_t nx_ep = tepval->eps[cand];   /* one read: connected to and recorded */
               if (tepval->mcp_stateless && pfe->connect_async_ok && !ssl_ctx) {
-                nx_fd = proxy_setup_ep_connect_async(tepval->eps[cand].xip,
-                    tepval->eps[cand].xport, tepval->eps[cand].protocol, pfe,
+                nx_fd = proxy_setup_ep_connect_async(nx_ep.xip, nx_ep.xport, nx_ep.protocol, pfe,
                     pp2hdr, pp2len, &ep_sel->ep_cfds[0].connect_pending);
-              } else nx_fd = proxy_setup_ep_connect(tepval->eps[cand].xip,
-                                             tepval->eps[cand].xport,
-                                             tepval->eps[cand].protocol,
+              } else nx_fd = proxy_setup_ep_connect(nx_ep.xip, nx_ep.xport, nx_ep.protocol,
                                              ssl_ctx, ssl, pfe, pp2hdr, pp2len);
               if (nx_fd >= 0) {
                 nx_sel = cand;
+                ep_sel->ep_cfds[0].addr = nx_ep;
                 if (!tepval->mcp_stateless)
                   tepval->ep_sel = cand + 1;  /* keep legacy RR rotation moving */
                 break;
@@ -2189,7 +2202,7 @@ pd_failover_ok: /* NORMAL success path falls through this label too — the
         // connect still in flight has not succeeded yet: its writable event
         // records the outcome (a success here would reset the failure count
         // ahead of every refusal and the breaker could never trip).
-        if (!ep_sel->ep_cfds[0].connect_pending) {
+        if (!ep_sel->ep_cfds[0].connect_pending && !ep_sel->ep_cfds[0].pooled) {
           circuit_breaker_record_success(tepval, sel);
         }
 
@@ -2520,6 +2533,9 @@ pd_failover_ok: /* NORMAL success path falls through this label too — the
             
             ep_sel->ep_cfds[0].ep_cfd = proxy_setup_ep_connect(epip, epport, (uint8_t)epprotocol, 
                                                                NULL, NULL, pfe, pp2hdr, pp2len);
+            ep_sel->ep_cfds[0].addr.xip = epip;
+            ep_sel->ep_cfds[0].addr.xport = epport;
+            ep_sel->ep_cfds[0].addr.protocol = (uint8_t)epprotocol;
             
             if (ep_sel->ep_cfds[0].ep_cfd > 0) {
               // Connection successful!

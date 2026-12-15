@@ -1666,6 +1666,7 @@ check_draining_endpoints(void)
                                : (idle_elapsed > (time_t)idle_to_s);
 
         if (idle_to_s > 0 &&
+            pfe->odir == 0 &&               /* a client's clocks; a leg has none */
             pfe->sse_active == 0 &&         /* do not kill active SSE streams */
             /* a TLS handshake in progress has its own deadline (above) */
             !atomic_load_explicit(&pfe->tls_hs, memory_order_acquire) &&
@@ -2328,6 +2329,17 @@ int circuit_breaker_candidate(proxy_epval_t *pool, int ep)
       (cb->state == CB_STATE_HALF_OPEN && cb->half_open_requests < cb->half_open_max_requests);
   circuit_breaker_unlock();
   return allow;
+}
+/* Whether a request may go to `ep` without being counted by its breaker:
+ * the breaker is off, or closed. */
+int circuit_breaker_closed(proxy_epval_t *pool, int ep)
+{
+  if (!pool || ep < 0 || ep >= pool->n_eps || ep >= MAX_PROXY_EP) return 0;
+  if (!pool->cb_enabled) return 1;
+  circuit_breaker_lock();
+  int closed = pool->circuit_breakers[ep].state == CB_STATE_CLOSED;
+  circuit_breaker_unlock();
+  return closed;
 }
 static void circuit_breaker_trip_actions(proxy_epval_t *pool, int ep, const char *reason)
 {
