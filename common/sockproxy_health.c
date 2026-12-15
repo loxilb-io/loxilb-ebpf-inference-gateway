@@ -1730,7 +1730,7 @@ check_draining_endpoints(void)
 
           if (end_due || sp_held_idle_close(empty_since, radix_now_ms, idle)) {
             log_debug("[HELD] fd=%d: %s, closing", pfe->fd,
-                      end_due ? "its pool is gone and the owed answer is out"
+                      end_due ? "marked to end and the owed answer is out"
                               : "idle on a listener with no rule");
             shutdown(pfe->fd, SHUT_RDWR);
           }

@@ -1544,6 +1544,11 @@ sp_native_priority_strip(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen)
   return cur;
 }
 
+/* Whether a request on this listener can be routed to another rule than the
+ * request before it (sockproxy_routing.c). Declared here, in the file that
+ * uses it, rather than in sockproxy_routing.h. */
+int sp_listener_routes_by_request(const proxy_map_ent_t *node);
+
 /*
  * proxy_sockmap_owned_dirs — which directions of a connection this rule's
  * data plane owns, so the pairing can leave them on the userspace relay
@@ -1584,6 +1589,11 @@ proxy_sockmap_owned_dirs(proxy_map_ent_t *ent, proxy_epval_t *epv,
   }
   in.strips_api_key = ai_security_should_strip_api_key(apikey_auth) ? 1 : 0;
   sockmap_gate_owned_dirs(&in, own_req, own_resp);
+  /* A listener whose rules route each request by its host, path or model
+   * owns the request direction too: a request the kernel moved would ride
+   * the backend of the request before it. */
+  if (sp_listener_routes_by_request(ent))
+    *own_req = 1;
 }
 
 /*
@@ -12303,6 +12313,19 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
 static int sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before);
 static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
 
+/* HTTP/1.1 keep-alive routing (sockproxy_ep.c). Declared here, its one
+ * caller, rather than in sockproxy_ep.h. */
+int sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node);
+
+/* Whether a read carrying more than one request is refused on this listener:
+ * one with an L7 policy, or, before a protocol switch, one whose rules route
+ * each request by its host, path or model. */
+static int
+sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
+{
+  return l7_policy_on(node) || (!h1_switched && sp_listener_routes_by_request(node));
+}
+
 /* A request head the gateway does not read as sent (a header name longer
  * than it keeps, a second or an empty Host): refused 400 before any byte of
  * it is relayed, and the connection closed. With an earlier request's answer
@@ -15826,11 +15849,12 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             goto burst_break;
           return -1;
         }
-        /* On a listener with an L7 policy a read carrying more than one
+        /* On a listener with an L7 policy, or one whose rules route each
+         * request by its host, path or model, a read carrying more than one
          * request is refused the same way: the parse phase would route and
          * decide it by its last request. */
-        if (pfe->head && l7_policy_on((proxy_map_ent_t *)pfe->head) &&
-            ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start)) {
+        if (pfe->head && ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start) &&
+            sp_multi_read_refused((proxy_map_ent_t *)pfe->head, h1_switched)) {
           if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)
             goto burst_break;
           return -1;
@@ -16090,7 +16114,15 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         } else if (mcp_boundary || ai_gw_boundary || l7_boundary ||
                    (!ai_gw_conn &&
                     (proxy_svc_forwards_netid((proxy_map_ent_t *)pfe->head) ||
-                     sp_pool_forwards_for(pfe->epv)))) {
+                     sp_pool_forwards_for(pfe->epv) ||
+                     /* Rules that route each request by its host, path or
+                      * model: the request is framed and routed at dispatch,
+                      * which keeps the leg only for the leg's own rule. Only
+                      * at a read that begins a request: a body still arriving
+                      * on a leg set up before the listener had such rules is
+                      * relayed on. */
+                     (pfe->creq_blk.at_start &&
+                      sp_listener_routes_by_request((proxy_map_ent_t *)pfe->head))))) {
           log_trace("[KA_FIX] fd=%d gate re-arm on live backend leg "
                     "(n_rfd=%d rfd0=%d)", pfe->fd, pfe->n_rfd, pfe->rfd[0]);
           pfe->ka_reparse = 1;
@@ -16689,6 +16721,45 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
               }
               if (ka_l7 == KA_L7_RELEASE)
                 ka_keep = 0;
+              /* Rules that route each request by its host, path or model: a
+               * request the lookup of a first request routes to another rule
+               * than the leg's, or to none, does not ride the leg. It is
+               * selected afresh, as a first request is, which answers it when
+               * it reaches no rule. With an earlier answer still owed (a
+               * client that sent it before that answer came) it is not
+               * relayed: nothing more from the client is, and the connection
+               * ends once the owed answers are out, as one whose pool is gone
+               * does (held_end, sockproxy_held_conn.h). */
+              int ka_route = 0;
+              if (ka_keep && ka_l7 == KA_L7_AS_TODAY &&
+                  sp_route_keepalive_moves(pfe, (proxy_map_ent_t *)pfe->head)) {
+                uint32_t rt_before;
+
+                if (sp_answer_owed_before(pfe, &rt_before)) {
+                  int end_now;
+
+                  atomic_store_explicit(&pfe->cresp_forwarded, rt_before,
+                                        memory_order_relaxed);
+                  pfe->rcv_off = 0;
+                  sp_hdr_disarm(&pfe->l7_hdr);
+                  PROXY_ENT_LOCK(pfe);
+                  pfe->held_end_upto = rt_before;
+                  atomic_store_explicit(&pfe->held_end, 1, memory_order_release);
+                  end_now = sp_pool_held_end_due(pfe);
+                  PROXY_ENT_UNLOCK(pfe);
+                  log_debug("[KA_ROUTE] fd=%d request %u routes to another rule while an "
+                            "answer is owed: not relayed, the connection ends after "
+                            "the owed answer%s", pfe->fd, rt_before + 1,
+                            end_now ? " (already out)" : "");
+                  if (end_now) {
+                    shutdown(pfe->fd, SHUT_RDWR);
+                    return -1;
+                  }
+                  goto burst_break;
+                }
+                ka_keep = 0;
+                ka_route = 1;
+              }
               /* Prefix routing: a kept leg is released only when this request,
                * on a new connection, would get a radix HIT that excludes the
                * kept endpoint; it then takes the release a model change takes. */
@@ -16702,6 +16773,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 log_debug("[KA_FIX] fd=%d releasing backend leg fd=%d ep=%d (%s) "
                          "before re-selecting", pfe->fd, pfe->rfd[0],
                          pfe->ep_num, ka_l7 == KA_L7_RELEASE ? "l7 route members" :
+                         ka_route ? "another rule" :
                          ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
                 /* The reason as the gate found it; the pool's rule reads it. */
                 const bepool_why_t at_gate = { .site = BEPOOL_AT_GATE, .ka_reason = ka_reason,

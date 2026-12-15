@@ -968,6 +968,37 @@ sp_radix_keepalive_moves(proxy_fd_ent_t *pfe, const proxy_map_ent_t *node)
   return radix_route_keepalive(rpool, &pfe->radix_req, &in, pfe->ep_num, NULL);
 }
 
+/* HTTP/1.1 keep-alive: 1 when the request framed on a kept leg is routed to a
+ * pool other than the leg's, or to none, by the lookup a first request takes
+ * on a listener without an L7 policy (proxy_setup_ep__: the request's Host,
+ * path and model). The leg is then released and the request selected as a
+ * first request is, which answers it there when it reaches no rule. 0 on a
+ * listener with an L7 policy, whose FORWARD always goes to the listener's
+ * pool (ka_l7_action decides those), and when the request is routed to the
+ * leg's own pool. Nothing is written or counted here. Declared in
+ * sockproxy_http.c, its one caller. */
+int
+sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node)
+{
+  proxy_epval_t *pool = NULL;
+  const char *model;
+
+  if (!pfe || !node || l7_policy_on(node))
+    return 0;
+  model = sp_route_model(pfe);
+  if (!pfe->http_hvok) {
+    if (sp_route_hostless(node, model, &pool) == SP_HOSTLESS_REFUSE)
+      return 1;
+  } else {
+    char host_only[256];
+
+    strip_port_from_hostname(pfe->host_url, host_only, sizeof(host_only));
+    pool = find_endpoint_lpm(node, host_only,
+                             pfe->http_path_ok ? pfe->request_path : "/", model);
+  }
+  return pool != (proxy_epval_t *)pfe->epv;
+}
+
 int
 proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
                  const char *host_str,
