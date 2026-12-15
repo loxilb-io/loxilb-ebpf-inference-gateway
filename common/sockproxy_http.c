@@ -7105,11 +7105,14 @@ proxy_release_rfd_why(proxy_fd_ent_t *pfe, const bepool_why_t *why)
 
   for (int i = 0; n < pfe->n_rfd && i < MAX_PROXY_EP; i++) {
     fd_ent = pfe->rfd_ent[i];
-    if (fd_ent && why && proxy_bepool_park(pfe, fd_ent, why)) {
-      pfe->rfd_ent[i] = NULL;
+    if (fd_ent && why && g_bepool.on) {
+      /* The slot first: no client names a connection that is parked. */
+      __atomic_store_n(&pfe->rfd_ent[i], NULL, __ATOMIC_RELEASE);
       pfe->rfd[i] = -1;
-      n++;
-      continue;
+      if (proxy_bepool_park(pfe, fd_ent, why)) {
+        n++;
+        continue;
+      }
     }
     if (fd_ent) {
       PROXY_ENT_LOCK(fd_ent);
@@ -10625,9 +10628,11 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
       sp_pool_hold(&npfe2->bepool_epv, tepval);
     }
     npfe2->seltype = seltype;
-    npfe2->ep_num = -1;  // P1.3: Backend FD should NOT decrement load (only client FD decrements)
-    npfe2->pd_decode_ep_idx = -1;
-    npfe2->odir = 1;
+    if (!parked) {
+      npfe2->ep_num = -1;  // P1.3: Backend FD should NOT decrement load (only client FD decrements)
+      npfe2->pd_decode_ep_idx = -1;
+      npfe2->odir = 1;
+    }
     npfe2->_id = rid;
     sp_pool_hold(&npfe2->epv, NULL);  // P1.3: Backend FD should NOT have epv reference
 
@@ -10678,11 +10683,13 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
       npfe2->session_header_name[sizeof(npfe2->session_header_name) - 1] = '\0';
 #ifdef HAVE_PROXY_EXTRA_DEBUG
       log_debug("[SESSION_LEARN_SETUP] Backend fd=%d will learn '%s' → ep[%d]",
-                ep_cfd, npfe2->session_header_name, npfe2->ep_num);
+                ep_cfd, npfe2->session_header_name, ep_num);
 #endif
     }
     npfe2->head = ent;
-    npfe2->ssl = ssl;
+    if (!parked) {
+      npfe2->ssl = ssl;
+    }
 
     /* A leg from the pool is on its rule's list already: what a walk of that
      * list reads or writes of it is set under the list's lock, its client
