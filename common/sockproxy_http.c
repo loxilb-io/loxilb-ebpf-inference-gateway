@@ -6923,8 +6923,8 @@ proxy_bepool_leg_reset(proxy_fd_ent_t *leg)
 }
 
 proxy_fd_ent_t *
-proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, uint32_t xip, uint16_t xport,
-                  uint8_t protocol, void *ssl_ctx)
+proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, int ep, uint32_t xip,
+                  uint16_t xport, uint8_t protocol, void *ssl_ctx)
 {
   bepool_take_ctx_t c;
   bepool_tbl_t *t;
@@ -6940,6 +6940,8 @@ proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, uint32_t xip, uin
   c.client_shard = notify_ent_thr(proxy_struct->ns, client->fd);
   c.n_workers = proxy_num_workers();
   proxy_bepool_kind(&c.kind, client, pool, protocol);
+  c.creq_not_http = client->creq_not_http != 0;
+  c.cb_not_closed = !circuit_breaker_closed(pool, ep);
   if (client->odir || bepool_may_take(&c) != BEPOOL_OK) {
     return NULL;
   }
@@ -10612,24 +10614,22 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     npfe2->stype = PROXY_SOCK_ACTIVE;
     npfe2->fd = ep_cfd;
     if (g_bepool.on && tepval && ep_num >= 0 && ep_num < tepval->n_eps) {
-      /* What the pool's rule asks of a leg when its client lets it go. A leg
-       * from the pool is on its rule's list: these, then its client, then
-       * the count (n_rfd) that lets a walk follow the pointer. */
-      npfe2->bepool_xip = tepval->eps[ep_num].xip;
-      npfe2->bepool_xport = tepval->eps[ep_num].xport;
-      npfe2->bepool_proto = (uint8_t)tepval->eps[ep_num].protocol;
+      /* What the pool's rule asks of a leg when its client lets it go: the
+       * address its connect was made to, which a leg from the pool keeps. */
+      if (!parked) {
+        npfe2->bepool_xip = ep_sel.ep_cfds[j].addr.xip;
+        npfe2->bepool_xport = ep_sel.ep_cfds[j].addr.xport;
+        npfe2->bepool_proto = ep_sel.ep_cfds[j].addr.protocol;
+      }
       npfe2->bepool_base = atomic_load_explicit(&npfe1->cresp_completed, memory_order_relaxed);
       sp_pool_hold(&npfe2->bepool_epv, tepval);
     }
-    npfe2->rfd[0] = npfe1->fd;
-    npfe2->rfd_ent[0] = npfe1;
     npfe2->seltype = seltype;
     npfe2->ep_num = -1;  // P1.3: Backend FD should NOT decrement load (only client FD decrements)
     npfe2->pd_decode_ep_idx = -1;
     npfe2->odir = 1;
     npfe2->_id = rid;
     sp_pool_hold(&npfe2->epv, NULL);  // P1.3: Backend FD should NOT have epv reference
-    npfe2->n_rfd++;
 
 #ifdef HAVE_HTTP_TRACE
     // CRITICAL: Copy trace context AND client connection info from frontend to backend
@@ -10669,7 +10669,6 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     // Session Learning: Copy learning parameters from client to backend connection
     if (npfe1->needs_session_learning) {
       npfe2->needs_session_learning = 1;
-      npfe2->ep_num = ep_num;  // Store endpoint number for learning (from loop variable)
       /* ep_num alone cannot be bound: it indexes ONE pool's eps[] and every
        * model pool on this service starts at 0. Carry the pool that owns it
        * (epv stays NULL here by the P1.3 load-accounting rule above). */
@@ -10685,6 +10684,15 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     npfe2->head = ent;
     npfe2->ssl = ssl;
 
+    /* A leg from the pool is on its rule's list already: what a walk of that
+     * list reads or writes of it is set under the list's lock, its client
+     * and the count (n_rfd) that lets a walk follow the pointer last. */
+    if (parked) {
+      PROXY_LOCK();
+    }
+    if (npfe1->needs_session_learning) {
+      npfe2->ep_num = ep_num;  // Store endpoint number for learning (from loop variable)
+    }
     // Initialize cache tracking for backend connection
     npfe2->cache_count = 0;
     npfe2->cache_total_size = 0;
@@ -10694,6 +10702,12 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     npfe2->qos_park_ns = 0;
     npfe2->qos_was_parked = 0;
     npfe2->qos_park_seen_ts = 0;
+    npfe2->rfd[0] = npfe1->fd;
+    __atomic_store_n(&npfe2->rfd_ent[0], npfe1, __ATOMIC_RELEASE);
+    npfe2->n_rfd++;
+    if (parked) {
+      PROXY_UNLOCK();
+    }
 
     if (connecting) {
       /* Linked and registered like any other leg, so a client teardown in

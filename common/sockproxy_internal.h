@@ -73,6 +73,7 @@ typedef struct proxy_ep_val {
   int needs_learning;             /* Session learning flag */
   int connect_pending;            /* handshake in flight: wired from the writable event */
   void *pooled;                   /* a parked leg taken in place of a connect (proxy_fd_ent_t *) */
+  proxy_ent_t addr;               /* what the connect was made to; zero where no leg is pooled */
 } proxy_ep_val_t;
 
 /*

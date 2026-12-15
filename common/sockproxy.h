@@ -2748,8 +2748,8 @@ uint64_t proxy_mono_ms(void);
  * three variables read at start; a parked leg for this client's request to
  * this endpoint, or NULL (the caller dials); an event on a parked leg. */
 void proxy_bepool_init(void);
-proxy_fd_ent_t *proxy_bepool_take(proxy_fd_ent_t *client, struct proxy_epval *pool, uint32_t xip,
-                                  uint16_t xport, uint8_t protocol, void *ssl_ctx);
+proxy_fd_ent_t *proxy_bepool_take(proxy_fd_ent_t *client, struct proxy_epval *pool, int ep,
+                                  uint32_t xip, uint16_t xport, uint8_t protocol, void *ssl_ctx);
 int proxy_bepool_parked_event(proxy_fd_ent_t *leg);
 
 /* Record why an HTTP/2 client connection is ending (sockproxy_h2.c): the
@@ -2879,6 +2879,7 @@ int find_next_healthy_endpoint(proxy_epval_t *tepval, int start_idx);
 int select_healthy_endpoint(proxy_epval_t *tepval, int algorithm_selection);
 void circuit_breaker_record_failure(proxy_epval_t *tepval, int ep_index);
 void circuit_breaker_record_success(proxy_epval_t *tepval, int ep_index);
+int circuit_breaker_closed(proxy_epval_t *pool, int ep);
 void circuit_breaker_record_origin_error(proxy_epval_t *tepval, int ep_index);
 void circuit_breaker_record_origin_success(proxy_epval_t *tepval, int ep_index);
 int chwbl_ring_lookup(chwbl_ring_t *ring, uint64_t hash);

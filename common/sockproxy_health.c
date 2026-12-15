@@ -2330,6 +2330,17 @@ int circuit_breaker_candidate(proxy_epval_t *pool, int ep)
   circuit_breaker_unlock();
   return allow;
 }
+/* Whether a request may go to `ep` without being counted by its breaker:
+ * the breaker is off, or closed. */
+int circuit_breaker_closed(proxy_epval_t *pool, int ep)
+{
+  if (!pool || ep < 0 || ep >= pool->n_eps || ep >= MAX_PROXY_EP) return 0;
+  if (!pool->cb_enabled) return 1;
+  circuit_breaker_lock();
+  int closed = pool->circuit_breakers[ep].state == CB_STATE_CLOSED;
+  circuit_breaker_unlock();
+  return closed;
+}
 static void circuit_breaker_trip_actions(proxy_epval_t *pool, int ep, const char *reason)
 {
   if (pool->pd_trie) {

@@ -139,6 +139,12 @@ take_rows(void)
   c = take_base();
   c.client_shard = -1;
   expect_int("take: the client is not registered", bepool_may_take(&c), BEPOOL_WORKER);
+  c = take_base();
+  c.creq_not_http = 1;
+  expect_int("take: the client's stream is not HTTP", bepool_may_take(&c), BEPOOL_KIND);
+  c = take_base();
+  c.cb_not_closed = 1;
+  expect_int("take: the endpoint's circuit breaker is not closed", bepool_may_take(&c), BEPOOL_BUSY);
   for (size_t i = 0; i < sizeof(kind_rows) / sizeof(kind_rows[0]); i++) {
     c = take_base();
     ((uint8_t *)&c.kind)[kind_rows[i].off] = kind_rows[i].val;
