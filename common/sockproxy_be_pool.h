@@ -518,31 +518,27 @@ typedef struct {
   uint32_t xip;
   uint16_t xport;
   uint8_t inv;         /* the endpoint is marked inactive */
+  uint8_t cb_open;     /* its circuit breaker is on and not closed */
 } bepool_slot_t;
 
-/* Non-zero: the circuit breaker of that slot is on and not closed. */
-typedef int (*bepool_slot_fn)(void *arg, int slot);
-
-/* Whether a pool no longer serves the address of a parked leg: no slot with
- * the address is active, or the breaker of an active slot with it is not
- * closed. No request takes such a leg; the sweep ends it. The match is by
- * address: a pool refreshed in place moves its slots. */
+/* Whether a pool no longer serves the address of a parked leg. The leg stays
+ * while some slot has its address, is active and has its breaker closed:
+ * selection may pick that slot and the take is allowed. Otherwise no request
+ * takes the leg and the sweep ends it. The match is by address: a pool
+ * refreshed in place moves its slots. A count below 0 means that no snapshot
+ * of the pool was taken: the leg stays and a later pass decides. */
 static inline int
-bepool_ep_gone(const bepool_slot_t *s, int n, uint32_t xip, uint16_t xport,
-               bepool_slot_fn cb_not_closed, void *arg)
+bepool_ep_gone(const bepool_slot_t *s, int n, uint32_t xip, uint16_t xport)
 {
-  int active = 0;
-
-  for (int i = 0; i < n; i++) {
-    if (s[i].xip != xip || s[i].xport != xport || s[i].inv) {
-      continue;
-    }
-    if (cb_not_closed && cb_not_closed(arg, i)) {
-      return 1;
-    }
-    active = 1;
+  if (n < 0) {
+    return 0;
   }
-  return !active;
+  for (int i = 0; i < n; i++) {
+    if (s[i].xip == xip && s[i].xport == xport && !s[i].inv && !s[i].cb_open) {
+      return 0;
+    }
+  }
+  return 1;
 }
 
 #endif /* __SOCKPROXY_BE_POOL_H__ */

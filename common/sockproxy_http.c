@@ -7063,22 +7063,28 @@ proxy_bepool_park(proxy_fd_ent_t *client, proxy_fd_ent_t *leg, const bepool_why_
   return 1;
 }
 
-static int
-proxy_bepool_slot_cb(void *arg, int slot)
-{
-  return !circuit_breaker_closed((proxy_epval_t *)arg, slot);
-}
-
 /* Whether the leg's pool no longer serves the leg's address: the endpoint
  * was marked inactive, removed or replaced, or its breaker is not closed.
- * The pool's endpoints are read as selection reads them, with no lock: the
- * count once, each slot once. */
+ *
+ * The pool's count and slots are written under the write side of the proxy's
+ * lock (a rule refreshed in place, a health change), so they are copied under
+ * its read side. The lock is tried, never waited for: this runs on a worker's
+ * tick. Not taken: no snapshot, the leg stays and a later pass decides. While
+ * it is held the slots are copied and nothing else is done: no leg is ended
+ * and no other lock is taken. The breaker's switch and each slot's state are
+ * atomic objects: reading one is an atomic load, and its value goes into the
+ * copy. The try is the bare call, as the watchdog's, and so is its unlock. */
 static int
 proxy_bepool_ep_gone(const proxy_fd_ent_t *leg, const proxy_epval_t *pool)
 {
   bepool_slot_t s[MAX_PROXY_EP];
-  int n = __atomic_load_n(&pool->n_eps, __ATOMIC_RELAXED);
+  int n, cb;
 
+  if (pthread_rwlock_tryrdlock(&proxy_struct->lock) != 0) {
+    return bepool_ep_gone(NULL, -1, leg->bepool_xip, leg->bepool_xport);
+  }
+  cb = pool->cb_enabled != 0;
+  n = pool->n_eps;
   if (n > MAX_PROXY_EP) {
     n = MAX_PROXY_EP;
   }
@@ -7086,9 +7092,10 @@ proxy_bepool_ep_gone(const proxy_fd_ent_t *leg, const proxy_epval_t *pool)
     s[i].xip = pool->eps[i].xip;
     s[i].xport = pool->eps[i].xport;
     s[i].inv = pool->eps[i].inv;
+    s[i].cb_open = cb && pool->circuit_breakers[i].state != CB_STATE_CLOSED;
   }
-  return bepool_ep_gone(s, n, leg->bepool_xip, leg->bepool_xport, proxy_bepool_slot_cb,
-                        (void *)pool);
+  pthread_rwlock_unlock(&proxy_struct->lock);
+  return bepool_ep_gone(s, n < 0 ? 0 : n, leg->bepool_xip, leg->bepool_xport);
 }
 
 static int
