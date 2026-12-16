@@ -329,6 +329,14 @@ site_rows(void)
     { "an L7 end",                               KA_LEG_MODEL,     0, KA_L7_END,      BEPOOL_REASON },
     { "a reason this file does not know",        99,               0, KA_L7_AS_TODAY, BEPOOL_REASON },
   };
+  /* the request is routed to another rule than the leg's, or to none */
+  static const struct { const char *name; int reason; int l7; int want; } route[] = {
+    { "routed to another rule",                  KA_LEG_KEPT,      KA_L7_AS_TODAY, BEPOOL_OK },
+    { "routed to no rule",                       KA_LEG_KEPT,      KA_L7_AS_TODAY, BEPOOL_OK },
+    { "another rule, the endpoint unhealthy",    KA_LEG_UNHEALTHY, KA_L7_AS_TODAY, BEPOOL_REASON },
+    { "another rule, the pool is gone",          KA_LEG_POOL_GONE, KA_L7_AS_TODAY, BEPOOL_REASON },
+    { "another rule under an L7 route",          KA_LEG_KEPT,      KA_L7_RELEASE,  BEPOOL_REASON },
+  };
   bepool_park_ctx_t c;
   char name[128];
 
@@ -351,6 +359,14 @@ site_rows(void)
     snprintf(name, sizeof(name), "gate reason: %s", why[i].name);
     expect_int(name, bepool_may_park(&c), why[i].want);
   }
+  for (size_t i = 0; i < sizeof(route) / sizeof(route[0]); i++) {
+    c = gate_base();
+    c.why.ka_reason = route[i].reason;
+    c.why.ka_l7 = route[i].l7;
+    c.why.ka_route = 1;
+    snprintf(name, sizeof(name), "gate reason: %s", route[i].name);
+    expect_int(name, bepool_may_park(&c), route[i].want);
+  }
   c = park_base();
   c.why.ka_reason = KA_LEG_UNHEALTHY;
   c.why.ka_l7 = KA_L7_RELEASE;
@@ -359,6 +375,14 @@ site_rows(void)
   /* what the client's counters say at the gate, after the read was framed */
   c = gate_base();
   expect_int("gate: the request whole in its read, the one before answered", bepool_may_park(&c), BEPOOL_OK);
+  /* a request routed to another rule: the same counters decide */
+  c = gate_base();
+  c.why.ka_reason = KA_LEG_KEPT;
+  c.why.ka_route = 1;
+  expect_int("gate: routed to another rule, the one before answered", bepool_may_park(&c), BEPOOL_OK);
+  c.forwarded = 5;
+  expect_int("gate: routed to another rule while the one before is owed its answer",
+             bepool_may_park(&c), BEPOOL_BUSY);
   c = gate_base();
   c.forwarded = 3;
   c.creq_open = 1;

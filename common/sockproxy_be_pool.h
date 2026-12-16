@@ -58,6 +58,7 @@ typedef struct {
   int ka_reason;   /* gate: ka_leg_reusable()'s reason, KA_LEG_* */
   int ka_radix;    /* gate: prefix routing moves a leg that was otherwise kept */
   int ka_l7;       /* gate: ka_l7_action()'s verdict, KA_L7_* */
+  int ka_route;    /* gate: the request is routed to another rule than the leg's, or to none */
 } bepool_why_t;
 
 typedef struct {
@@ -247,8 +248,9 @@ bepool_leg_answered(const bepool_park_ctx_t *c)
 }
 
 /* The gate parks a leg only when the next request goes elsewhere while the
- * leg itself is sound: another model, or a prefix route that moves a leg
- * that was otherwise kept. An unhealthy endpoint, a replaced TLS policy, a
+ * leg itself is sound: another model, or a leg that was otherwise kept and is
+ * moved by a prefix route or by the request's own rule (another rule of the
+ * listener, or none). An unhealthy endpoint, a replaced TLS policy, a
  * pool that is gone, an unpinned connection and an L7 route end the leg. */
 static inline int
 bepool_gate_reason_ok(const bepool_why_t *w)
@@ -256,7 +258,8 @@ bepool_gate_reason_ok(const bepool_why_t *w)
   if (w->ka_l7 != KA_L7_AS_TODAY) {
     return 0;
   }
-  return w->ka_reason == KA_LEG_MODEL || (w->ka_reason == KA_LEG_KEPT && w->ka_radix);
+  return w->ka_reason == KA_LEG_MODEL ||
+         (w->ka_reason == KA_LEG_KEPT && (w->ka_radix || w->ka_route));
 }
 
 /* The requests the leg will have carried once it is parked. */

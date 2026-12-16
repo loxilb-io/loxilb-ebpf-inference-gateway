@@ -16777,7 +16777,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                          ka_radix ? "prefix route" : ka_leg_reason_str(ka_reason));
                 /* The reason as the gate found it; the pool's rule reads it. */
                 const bepool_why_t at_gate = { .site = BEPOOL_AT_GATE, .ka_reason = ka_reason,
-                                               .ka_radix = ka_radix, .ka_l7 = ka_l7 };
+                                               .ka_radix = ka_radix, .ka_l7 = ka_l7,
+                                               .ka_route = ka_route };
                 proxy_release_rfd_why(pfe, &at_gate);
               }
             }
