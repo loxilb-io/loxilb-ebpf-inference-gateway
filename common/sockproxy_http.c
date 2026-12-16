@@ -7064,16 +7064,48 @@ proxy_bepool_park(proxy_fd_ent_t *client, proxy_fd_ent_t *leg, const bepool_why_
 }
 
 static int
+proxy_bepool_slot_cb(void *arg, int slot)
+{
+  return !circuit_breaker_closed((proxy_epval_t *)arg, slot);
+}
+
+/* Whether the leg's pool no longer serves the leg's address: the endpoint
+ * was marked inactive, removed or replaced, or its breaker is not closed.
+ * The pool's endpoints are read as selection reads them, with no lock: the
+ * count once, each slot once. */
+static int
+proxy_bepool_ep_gone(const proxy_fd_ent_t *leg, const proxy_epval_t *pool)
+{
+  bepool_slot_t s[MAX_PROXY_EP];
+  int n = __atomic_load_n(&pool->n_eps, __ATOMIC_RELAXED);
+
+  if (n > MAX_PROXY_EP) {
+    n = MAX_PROXY_EP;
+  }
+  for (int i = 0; i < n; i++) {
+    s[i].xip = pool->eps[i].xip;
+    s[i].xport = pool->eps[i].xport;
+    s[i].inv = pool->eps[i].inv;
+  }
+  return bepool_ep_gone(s, n, leg->bepool_xip, leg->bepool_xport, proxy_bepool_slot_cb,
+                        (void *)pool);
+}
+
+static int
 proxy_bepool_node_dead(const bepool_node_t *n, void *arg)
 {
   const proxy_fd_ent_t *leg = n->leg;
   const proxy_map_ent_t *ent = n->ment;
+  const proxy_epval_t *pool = n->pool;
 
   (void)arg;
   /* A leg that is no longer current may have left its listener: nothing of
    * the node but the leg's own shell is read then. */
-  return !proxy_bepool_leg_current(leg, n->gen) || ent->val.sched_free ||
-         sp_pool_is_unlinked((const proxy_epval_t *)n->pool) || proxy_leg_tls_stale(ent, leg);
+  if (!proxy_bepool_leg_current(leg, n->gen) || ent->val.sched_free ||
+      sp_pool_is_unlinked(pool) || proxy_leg_tls_stale(ent, leg)) {
+    return 1;
+  }
+  return pool && proxy_bepool_ep_gone(leg, pool);
 }
 
 static void

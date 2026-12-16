@@ -659,6 +659,39 @@ worker_rows(void)
   }
 }
 
+/* ---- an endpoint the pool no longer serves ------------------------------ */
+
+static int
+cb_mask(void *arg, int slot)
+{
+  return (*(const unsigned *)arg >> slot) & 1u;
+}
+
+static void
+ep_rows(void)
+{
+  static const bepool_slot_t two[] = { { IP1, 80, 0 }, { IP2, 80, 0 } };
+  static const bepool_slot_t down[] = { { IP1, 80, 1 }, { IP2, 80, 0 } };
+  static const bepool_slot_t twice[] = { { IP1, 80, 1 }, { IP1, 80, 0 } };
+  static const bepool_slot_t twice_down[] = { { IP1, 80, 1 }, { IP1, 80, 1 } };
+  unsigned open0 = 1u, open1 = 2u;
+
+  expect_int("ep: an active slot has the address: stays", bepool_ep_gone(two, 2, IP1, 80, NULL, NULL), 0);
+  expect_int("ep: no slot has the address: goes", bepool_ep_gone(two, 2, 0x0a000003u, 80, NULL, NULL), 1);
+  expect_int("ep: the address at another port is another endpoint: goes",
+             bepool_ep_gone(two, 2, IP1, 81, NULL, NULL), 1);
+  expect_int("ep: its slot is inactive: goes", bepool_ep_gone(down, 2, IP1, 80, NULL, NULL), 1);
+  expect_int("ep: two slots, one active: stays", bepool_ep_gone(twice, 2, IP1, 80, NULL, NULL), 0);
+  expect_int("ep: two slots, both inactive: goes", bepool_ep_gone(twice_down, 2, IP1, 80, NULL, NULL), 1);
+  expect_int("ep: its breaker is not closed: goes", bepool_ep_gone(two, 2, IP1, 80, cb_mask, &open0), 1);
+  expect_int("ep: another endpoint's breaker is not closed: stays",
+             bepool_ep_gone(two, 2, IP1, 80, cb_mask, &open1), 0);
+  expect_int("ep: the breaker of an inactive slot is not asked: stays",
+             bepool_ep_gone(twice, 2, IP1, 80, cb_mask, &open0), 0);
+  expect_int("ep: a pool with no endpoints: goes", bepool_ep_gone(two, 0, IP1, 80, NULL, NULL), 1);
+  expect_int("ep: a slot past the count is not read: goes", bepool_ep_gone(two, 1, IP2, 80, NULL, NULL), 1);
+}
+
 int
 main(void)
 {
@@ -669,6 +702,7 @@ main(void)
   peek_rows();
   table_rows();
   worker_rows();
+  ep_rows();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }
