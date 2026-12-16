@@ -1398,6 +1398,7 @@ struct proxy_fd_ent {
   uint8_t  creq_ka_prev;
   uint8_t  cresp_ka;
   uint8_t  bepool_parked;
+  uint8_t  bepool_taken;      /* taken from the pool; cleared when it is parked again */
   uint8_t  bepool_proto;
   uint16_t bepool_xport;
   uint32_t bepool_xip;

@@ -464,6 +464,15 @@ site_rows(void)
 /* ---- the peek and the generation --------------------------------------- */
 
 static void
+unanswered_rows(void)
+{
+  expect_int("502: plain rule, leg not taken: no", bepool_unanswered_502(0, 0), 0);
+  expect_int("502: plain rule, leg taken: yes", bepool_unanswered_502(0, 1), 1);
+  expect_int("502: AI-gateway rule, leg not taken: yes", bepool_unanswered_502(1, 0), 1);
+  expect_int("502: AI-gateway rule, leg taken: yes", bepool_unanswered_502(1, 1), 1);
+}
+
+static void
 peek_rows(void)
 {
   expect_int("peek: would block is alive", bepool_peek_class(-1, EAGAIN), BEPOOL_PEEK_ALIVE);
@@ -697,6 +706,7 @@ main(void)
   park_rows_run();
   site_rows();
   peek_rows();
+  unanswered_rows();
   table_rows();
   worker_rows();
   ep_rows();

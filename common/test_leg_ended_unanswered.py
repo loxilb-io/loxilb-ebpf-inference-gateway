@@ -16,7 +16,11 @@ Nothing is sent, and the teardown's rule decides the record, when:
   - no whole request reached the gate, an answer already began, a status or
     a record already accounts for the request, or a reaper or stall named
     the end;
-  - the rule is not AI-gateway, or the client has no socket.
+  - the rule is not AI-gateway and the leg was not taken from the backend
+    pool, or the client has no socket.
+On a rule that is not AI-gateway a leg taken from the pool, until it is
+parked again, is answered the same 502 under the same conditions
+(bepool_unanswered_502, cut out of sockproxy_be_pool.h).
 A TLS client is also told the stream ended (SSL_shutdown).
 
 The production function runs against stubs; proxy_pdestroy is checked to
@@ -33,6 +37,7 @@ def body(src, start):
     return src[i:src.index('\n}\n', i) + 3]
 
 fn = body(http, 'static void\nproxy_backend_leg_ended_unanswered(')
+rule = body((root / 'sockproxy_be_pool.h').read_text(), 'static inline int\nbepool_unanswered_502(')
 pd = body(http, 'void\nproxy_pdestroy(')
 call = pd.find('  proxy_backend_leg_ended_unanswered(pfe);\n')
 lock = pd.find('  PROXY_LOCK();\n')
@@ -51,6 +56,7 @@ prefix = r'''
 typedef struct proxy_fd_ent {
   int odir, fd, n_rfd, pd_phase;
   uint8_t pd_sg_drain, ai_gw_mode, pd_rule, resp_kernel, metric_ai_recorded, end_cause;
+  uint8_t bepool_taken;
   uint16_t metric_response_status;
   uint64_t metric_req_start_ns;
   void *h2_session, *ssl;
@@ -112,6 +118,13 @@ int main(void) {
   NONE("already recorded", cl.metric_ai_recorded = 1);
   NONE("a reaper named the end", cl.end_cause = 6);
   NONE("not AI gateway", cl.ai_gw_mode = 0);
+  reset(); cl.ai_gw_mode = 0; leg.bepool_taken = 1;
+  proxy_backend_leg_ended_unanswered(&leg);
+  printf("  %-44s -> %d 502(s), status %d, recorded %d\n", "not AI gateway, leg taken from the pool",
+         sent, cl.metric_response_status, cl.metric_ai_recorded);
+  if (sent != 1 || cl.metric_response_status != 502 || !cl.metric_ai_recorded) bad = 1;
+  NONE("leg taken, a status already sent", cl.ai_gw_mode = 0; leg.bepool_taken = 1; cl.metric_response_status = 200);
+  NONE("leg taken, answer begun", cl.ai_gw_mode = 0; leg.bepool_taken = 1; cl.started = 1);
   NONE("client has no socket", cl.fd = -1);
   NONE("client leg unlinked", leg.n_rfd = 0);
   NONE("called on a client entry", leg.odir = 0);
@@ -121,7 +134,7 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory() as d:
     src = Path(d) / 'test.c'
-    src.write_text(prefix + fn + test)
+    src.write_text(prefix + rule + fn + test)
     cc = os.environ.get('CC', 'cc')
     subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-unused-parameter', '-fsanitize=address,undefined',

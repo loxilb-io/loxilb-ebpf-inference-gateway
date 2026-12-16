@@ -332,6 +332,18 @@ bepool_peek_class(long rc, int err)
   return (rc < 0 && err == EINTR) ? BEPOOL_PEEK_RETRY : BEPOOL_PEEK_DEAD;
 }
 
+/* Whether a backend leg that ended under the whole request it was to
+ * answer, before any byte of an answer, is answered 502 by the gateway: on
+ * an AI-gateway rule, as before the pool; on any other rule for a leg that
+ * was taken from the pool, until it is parked again, because the backend may
+ * have closed it while it was parked and the client would get a bare close
+ * for it. The request is not sent again. */
+static inline int
+bepool_unanswered_502(int ai_gw, int taken)
+{
+  return ai_gw || taken;
+}
+
 /* A node is the table's word for a leg, not the leg: it is current only
  * while the leg still says it is parked and has the generation it was
  * parked with. */
