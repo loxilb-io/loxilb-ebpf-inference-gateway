@@ -659,6 +659,36 @@ worker_rows(void)
   }
 }
 
+/* ---- an endpoint the pool no longer serves ------------------------------ */
+
+static void
+ep_rows(void)
+{
+  static const bepool_slot_t two[] = { { IP1, 80, 0, 0 }, { IP2, 80, 0, 0 } };
+  static const bepool_slot_t down[] = { { IP1, 80, 1, 0 }, { IP2, 80, 0, 0 } };
+  static const bepool_slot_t twice[] = { { IP1, 80, 1, 0 }, { IP1, 80, 0, 0 } };
+  static const bepool_slot_t twice_down[] = { { IP1, 80, 1, 0 }, { IP1, 80, 1, 0 } };
+  static const bepool_slot_t open0[] = { { IP1, 80, 0, 1 }, { IP2, 80, 0, 0 } };
+  static const bepool_slot_t open1[] = { { IP1, 80, 0, 0 }, { IP2, 80, 0, 1 } };
+  static const bepool_slot_t twice_open0[] = { { IP1, 80, 1, 1 }, { IP1, 80, 0, 0 } };
+  static const bepool_slot_t twin_open0[] = { { IP1, 80, 0, 1 }, { IP1, 80, 0, 0 } };
+
+  expect_int("ep: an active slot has the address: stays", bepool_ep_gone(two, 2, IP1, 80), 0);
+  expect_int("ep: no slot has the address: goes", bepool_ep_gone(two, 2, 0x0a000003u, 80), 1);
+  expect_int("ep: the address at another port is another endpoint: goes", bepool_ep_gone(two, 2, IP1, 81), 1);
+  expect_int("ep: its slot is inactive: goes", bepool_ep_gone(down, 2, IP1, 80), 1);
+  expect_int("ep: two slots, one active: stays", bepool_ep_gone(twice, 2, IP1, 80), 0);
+  expect_int("ep: two slots, both inactive: goes", bepool_ep_gone(twice_down, 2, IP1, 80), 1);
+  expect_int("ep: its breaker is not closed: goes", bepool_ep_gone(open0, 2, IP1, 80), 1);
+  expect_int("ep: another endpoint's breaker is not closed: stays", bepool_ep_gone(open1, 2, IP1, 80), 0);
+  expect_int("ep: the breaker of an inactive slot does not count: stays",
+             bepool_ep_gone(twice_open0, 2, IP1, 80), 0);
+  expect_int("ep: a pool with no endpoints: goes", bepool_ep_gone(two, 0, IP1, 80), 1);
+  expect_int("ep: a slot past the count is not read: goes", bepool_ep_gone(two, 1, IP2, 80), 1);
+  expect_int("ep: two active slots, one breaker not closed: stays", bepool_ep_gone(twin_open0, 2, IP1, 80), 0);
+  expect_int("ep: no snapshot: stays", bepool_ep_gone(two, -1, IP1, 80), 0);
+}
+
 int
 main(void)
 {
@@ -669,6 +699,7 @@ main(void)
   peek_rows();
   table_rows();
   worker_rows();
+  ep_rows();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

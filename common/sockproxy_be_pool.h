@@ -513,4 +513,32 @@ bepool_sweep(bepool_tbl_t *t, uint32_t idle_ms, uint64_t now_ms,
   return n_out;
 }
 
+/* One slot of a pool's endpoints, as the sweep copies it. */
+typedef struct {
+  uint32_t xip;
+  uint16_t xport;
+  uint8_t inv;         /* the endpoint is marked inactive */
+  uint8_t cb_open;     /* its circuit breaker is on and not closed */
+} bepool_slot_t;
+
+/* Whether a pool no longer serves the address of a parked leg. The leg stays
+ * while some slot has its address, is active and has its breaker closed:
+ * selection may pick that slot and the take is allowed. Otherwise no request
+ * takes the leg and the sweep ends it. The match is by address: a pool
+ * refreshed in place moves its slots. A count below 0 means that no snapshot
+ * of the pool was taken: the leg stays and a later pass decides. */
+static inline int
+bepool_ep_gone(const bepool_slot_t *s, int n, uint32_t xip, uint16_t xport)
+{
+  if (n < 0) {
+    return 0;
+  }
+  for (int i = 0; i < n; i++) {
+    if (s[i].xip == xip && s[i].xport == xport && !s[i].inv && !s[i].cb_open) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 #endif /* __SOCKPROXY_BE_POOL_H__ */
