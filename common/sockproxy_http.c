@@ -6971,6 +6971,7 @@ proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, int ep, uint32_t 
     } while (alive == BEPOOL_PEEK_RETRY);
     if (alive == BEPOOL_PEEK_ALIVE && !(leg->ssl && SSL_pending((SSL *)leg->ssl))) {
       leg->bepool_parked = 0;
+      leg->bepool_taken = 1;
       proxy_bepool_leg_reset(leg);
       return leg;
     }
@@ -7054,6 +7055,7 @@ proxy_bepool_park(proxy_fd_ent_t *client, proxy_fd_ent_t *leg, const bepool_why_
   }
   leg->bepool_reqs = bepool_leg_reqs_now(&c);
   leg->bepool_parked = 1;
+  leg->bepool_taken = 0;
   for (int j = 0; j < leg->n_rfd && j < MAX_PROXY_EP; j++) {
     leg->rfd_ent[j] = NULL;
     leg->rfd[j] = -1;
@@ -9143,7 +9145,8 @@ proxy_backend_leg_unanswered(proxy_fd_ent_t *pfe, int ssl_error,
 }
 
 /* A backend leg going away under the whole HTTP/1.1 request it was to answer,
- * before any answer, on an AI-gateway rule that is not P/D: the client is
+ * before any answer, on an AI-gateway rule that is not P/D, or on any rule
+ * when the leg was taken from the pool (bepool_unanswered_502): the client is
  * told what a refused connect tells it, a 502, and the request is recorded
  * completed with that status, as the TLS leg's failure is
  * (proxy_backend_leg_unanswered). Without it the client got the bare close.
@@ -9167,7 +9170,8 @@ proxy_backend_leg_ended_unanswered(proxy_fd_ent_t *pfe)
     return;
   }
   client = pfe->rfd_ent[0];
-  if (!client || client->odir != 0 || client->fd <= 0 || !client->ai_gw_mode ||
+  if (!client || client->odir != 0 || client->fd <= 0 ||
+      !bepool_unanswered_502(client->ai_gw_mode != 0, pfe->bepool_taken) ||
       client->pd_rule || client->pd_phase != PD_PHASE_NONE ||
       client->h2_session || client->resp_kernel) {
     return;
