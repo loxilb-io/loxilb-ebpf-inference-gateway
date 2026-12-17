@@ -23,6 +23,11 @@ parked again, is answered the same 502 under the same conditions
 (bepool_unanswered_502, cut out of sockproxy_be_pool.h).
 A TLS client is also told the stream ended (SSL_shutdown).
 
+global_stats.bepool_unanswered counts the 502 sent for a leg taken from the
+pool, here and in the TLS leg's function (proxy_backend_leg_unanswered, also
+run against the stubs): once for a taken leg, not at all for a leg that was
+not taken, though its client gets the 502 as well, nor where no 502 is sent.
+
 The production function runs against stubs; proxy_pdestroy is checked to
 call it with nothing held, before it takes PROXY_LOCK."""
 from pathlib import Path
@@ -37,6 +42,7 @@ def body(src, start):
     return src[i:src.index('\n}\n', i) + 3]
 
 fn = body(http, 'static void\nproxy_backend_leg_ended_unanswered(')
+tls_fn = body(http, 'static int\nproxy_backend_leg_unanswered(')
 rule = body((root / 'sockproxy_be_pool.h').read_text(), 'static inline int\nbepool_unanswered_502(')
 pd = body(http, 'void\nproxy_pdestroy(')
 call = pd.find('  proxy_backend_leg_ended_unanswered(pfe);\n')
@@ -48,18 +54,25 @@ assert pd.find('  proxy_h2_backend_leg_end(pfe);\n') < call, \
 
 prefix = r'''
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #define INET_ADDRSTRLEN 16
 #define PD_PHASE_NONE 0
+#define PROXY_LEG_NOT_ANSWERED 0
+#define PROXY_LEG_ANSWERED_H1  1
+#define PROXY_LEG_ANSWERED_H2  2
+#define SSL_ERROR_SSL 1
+static struct { _Atomic uint64_t bepool_unanswered; } global_stats;
 typedef struct proxy_fd_ent {
   int odir, fd, n_rfd, pd_phase;
   uint8_t pd_sg_drain, ai_gw_mode, pd_rule, resp_kernel, metric_ai_recorded, end_cause;
-  uint8_t bepool_taken;
+  uint8_t bepool_taken, leg_rx_seen;
   uint16_t metric_response_status;
   uint64_t metric_req_start_ns;
-  void *h2_session, *ssl;
+  struct { int h2_enabled; } *h2_session;
+  void *ssl;
   int started, locked;
   struct proxy_fd_ent *rfd_ent[2];
 } proxy_fd_ent_t;
@@ -81,6 +94,10 @@ static int proxy_send_backend_unreachable_forwarded(proxy_fd_ent_t *p, const cha
 }
 static void cresp_note_local_answer(proxy_fd_ent_t *p) { p->started = 1; }
 static int SSL_shutdown(void *s) { (void)s; shut++; return 0; }
+static unsigned long ERR_peek_error(void) { return 0; }
+static void ERR_error_string_n(unsigned long e, char *o, size_t n) { (void)e; snprintf(o, n, "-"); }
+static int proxy_h2_backend_leg_unanswered(proxy_fd_ent_t *c, proxy_fd_ent_t *l) { (void)c; (void)l; return 0; }
+#define COUNTED ((int)atomic_load(&global_stats.bepool_unanswered))
 '''
 test = r'''
 static proxy_fd_ent_t cl, leg;
@@ -89,9 +106,10 @@ static void reset(void) {
   cl.odir = 0; cl.fd = 7; cl.ai_gw_mode = 1; cl.metric_req_start_ns = 100;
   leg.odir = 1; leg.fd = 8; leg.n_rfd = 1; leg.rfd_ent[0] = &cl;
   sent = shut = named = locks = 0;
+  atomic_store(&global_stats.bepool_unanswered, 0);
 }
 #define NONE(what, setup) do { reset(); setup; proxy_backend_leg_ended_unanswered(&leg); \
-  printf("  %-44s -> %d 502(s)\n", what, sent); if (sent != 0) bad = 1; } while (0)
+  printf("  %-44s -> %d 502(s)\n", what, sent); if (sent != 0 || COUNTED != 0) bad = 1; } while (0)
 int main(void) {
   int bad = 0;
   reset();
@@ -123,6 +141,24 @@ int main(void) {
   printf("  %-44s -> %d 502(s), status %d, recorded %d\n", "not AI gateway, leg taken from the pool",
          sent, cl.metric_response_status, cl.metric_ai_recorded);
   if (sent != 1 || cl.metric_response_status != 502 || !cl.metric_ai_recorded) bad = 1;
+  printf("  %-44s -> counted %d\n", "not AI gateway, leg taken from the pool", COUNTED);
+  if (COUNTED != 1) bad = 1;
+  reset();
+  proxy_backend_leg_ended_unanswered(&leg);
+  printf("  %-44s -> %d 502(s), counted %d\n", "AI gateway, leg not taken from the pool", sent, COUNTED);
+  if (sent != 1 || COUNTED != 0) bad = 1;
+  reset(); leg.bepool_taken = 1;
+  int r = proxy_backend_leg_unanswered(&leg, 0, "ssl-read", 0);
+  printf("  %-44s -> %d 502(s), counted %d\n", "the TLS leg's function, leg taken", sent, COUNTED);
+  if (r != PROXY_LEG_ANSWERED_H1 || sent != 1 || COUNTED != 1) bad = 1;
+  reset();
+  r = proxy_backend_leg_unanswered(&leg, 0, "ssl-read", 0);
+  printf("  %-44s -> %d 502(s), counted %d\n", "the TLS leg's function, leg not taken", sent, COUNTED);
+  if (r != PROXY_LEG_ANSWERED_H1 || sent != 1 || COUNTED != 0) bad = 1;
+  reset(); leg.bepool_taken = 1; cl.started = 1;
+  r = proxy_backend_leg_unanswered(&leg, 0, "ssl-read", 0);
+  printf("  %-44s -> %d 502(s), counted %d\n", "the TLS leg's function, taken, answer begun", sent, COUNTED);
+  if (r != PROXY_LEG_NOT_ANSWERED || sent != 0 || COUNTED != 0) bad = 1;
   NONE("leg taken, a status already sent", cl.ai_gw_mode = 0; leg.bepool_taken = 1; cl.metric_response_status = 200);
   NONE("leg taken, answer begun", cl.ai_gw_mode = 0; leg.bepool_taken = 1; cl.started = 1);
   NONE("client has no socket", cl.fd = -1);
@@ -134,7 +170,7 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory() as d:
     src = Path(d) / 'test.c'
-    src.write_text(prefix + rule + fn + test)
+    src.write_text(prefix + rule + fn + tls_fn + test)
     cc = os.environ.get('CC', 'cc')
     subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-unused-parameter', '-fsanitize=address,undefined',

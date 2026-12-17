@@ -263,6 +263,8 @@ typedef struct proxy_global_stats {
     _Atomic uint64_t hdr_deadline_drops;         // client connections dropped for not completing their request headers in time
     _Atomic uint64_t tls_hs_drops[3];            // frontend TLS handshakes that did not complete, by enum sp_tls_hs_end
     _Atomic uint64_t tls_hs_evicted;             // pending frontend TLS handshakes cut to make room at LLB_TLS_HS_MAX_PENDING
+    _Atomic uint64_t bepool_reuse;               // backend connections taken from the pool
+    _Atomic uint64_t bepool_unanswered;          // taken ones that ended under a request before any answer byte (502 sent)
     // SGLang P/D dual-dispatch observability (mirrors the failover family above)
     _Atomic uint64_t pd_sg_prefill_abort_decode; // prefill drain-leg failure forced a decode-leg abort
     _Atomic uint64_t pd_sg_decode_close_drain;   // decode-leg failure closed the prefill drain leg
@@ -2752,6 +2754,7 @@ void proxy_bepool_init(void);
 proxy_fd_ent_t *proxy_bepool_take(proxy_fd_ent_t *client, struct proxy_epval *pool, int ep,
                                   uint32_t xip, uint16_t xport, uint8_t protocol, void *ssl_ctx);
 int proxy_bepool_parked_event(proxy_fd_ent_t *leg);
+uint64_t proxy_bepool_parked_count(void);
 
 /* Record why an HTTP/2 client connection is ending (sockproxy_h2.c): the
  * first cause wins; `err` is an errno or 0; `leg` is the backend connection

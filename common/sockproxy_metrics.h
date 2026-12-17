@@ -267,9 +267,12 @@ typedef struct proxy_metrics_snapshot {
      * blocks above. */
     uint64_t tls_hs_pending;
     uint64_t tls_hs_evicted;
+    uint64_t bepool_reuse;        /* backend connections taken from the pool (a counter) */
+    uint64_t bepool_idle;         /* parked in the pool now, all workers (a gauge) */
+    uint64_t bepool_unanswered;   /* taken, ended before any answer byte, 502 sent (a counter) */
 } proxy_metrics_snapshot_t;
 
-_Static_assert(sizeof(proxy_metrics_snapshot_t) == 6136,
+_Static_assert(sizeof(proxy_metrics_snapshot_t) == 6160,
                "proxy_metrics_snapshot_t ABI: keep C, Go and stub mirrors aligned");
 
 /* =========================================================================
