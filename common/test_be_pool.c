@@ -43,7 +43,7 @@ cfg_rows(void)
   bepool_cfg_t c;
 
   bepool_cfg_read(&c, NULL, NULL, NULL);
-  expect_int("cfg: unset is off", c.on, 0);
+  expect_int("cfg: unset is on", c.on, 1);
   expect_int("cfg: unset idle time is 1000 ms", c.idle_ms, 1000);
   expect_int("cfg: unset bound is 64", c.max_idle, 64);
   bepool_cfg_read(&c, "1", "250", "8");
@@ -54,6 +54,8 @@ cfg_rows(void)
   expect_int("cfg: 0 is off", c.on, 0);
   expect_int("cfg: idle time 0 falls back", c.idle_ms, 1000);
   expect_int("cfg: bound 0 falls back", c.max_idle, 64);
+  bepool_cfg_read(&c, "", NULL, NULL);
+  expect_int("cfg: an empty switch is off", c.on, 0);
   bepool_cfg_read(&c, "true", "abc", "-5");
   expect_int("cfg: a word is off", c.on, 0);
   expect_int("cfg: junk idle time falls back", c.idle_ms, 1000);

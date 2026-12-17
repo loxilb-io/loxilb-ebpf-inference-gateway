@@ -82,18 +82,21 @@ bepool_cfg_u32(const char *s, uint32_t lo, uint32_t hi, uint32_t def)
   return (errno || *end || v < lo || v > hi) ? def : (uint32_t)v;
 }
 
-/* The three variables as the environment gave them; read once at start. */
+/* The three variables as the environment gave them; read once at start. The
+ * pool is on when the switch is not set or is exactly 1; every other value
+ * that is set, 0 and a word and an empty one, leaves it off. */
 static inline void
 bepool_cfg_read(bepool_cfg_t *c, const char *on, const char *idle_ms, const char *max_idle)
 {
-  c->on = on && on[0] == '1' && on[1] == '\0';
+  c->on = !on || (on[0] == '1' && on[1] == '\0');
   c->idle_ms = bepool_cfg_u32(idle_ms, 1, BEPOOL_IDLE_MS_MAX, BEPOOL_IDLE_MS_DEF);
   c->max_idle = bepool_cfg_u32(max_idle, 1, BEPOOL_MAX_IDLE_MAX, BEPOOL_MAX_IDLE_DEF);
 }
 
 /* Which of the three was set to a value the reader did not take (bit 0, 1,
  * 2 in the order above): the start-up warning, so that a switch set to a
- * word is not silently off. The switch takes 1 and 0. */
+ * word is not silently off. The switch takes 1 and 0; a refused value of it
+ * leaves the pool off. */
 static inline int
 bepool_cfg_refused(const char *on, const char *idle_ms, const char *max_idle)
 {
