@@ -613,6 +613,77 @@ table_rows(void)
   expect_int("sweep: with the generation it was parked with", (long)ev.gen[0], 1);
 }
 
+/* ---- the count of parked legs ------------------------------------------- */
+
+static long
+nodes_walked(bepool_tbl_t *tbls)
+{
+  long c = 0;
+
+  for (int w = 0; w < N_WORKERS; w++) {
+    for (unsigned i = 0; i < BEPOOL_BUCKETS; i++) {
+      for (bepool_addr_t *a = tbls[w].b[i]; a; a = a->next) {
+        for (bepool_node_t *n = a->lifo; n; n = n->next) {
+          c++;
+        }
+      }
+    }
+  }
+  return c;
+}
+
+/* The sum of the tables' counts is the nodes their lists hold, and that is
+ * `want`. */
+static void
+expect_parked(const char *name, bepool_tbl_t *tbls, long want)
+{
+  expect_int(name, (long)bepool_tbls_parked(tbls, N_WORKERS), nodes_walked(tbls));
+  expect_int("parked: the lists hold what the row says", nodes_walked(tbls), want);
+}
+
+static void
+parked_rows(void)
+{
+  bepool_tbl_t tbls[N_WORKERS];
+  struct evicted ev;
+  uint64_t gen = 0;
+
+  memset(tbls, 0, sizeof(tbls));
+  memset(&ev, 0, sizeof(ev));
+  expect_parked("parked: nothing parked", tbls, 0);
+  bepool_put(&tbls[0], 64, IP1, 80, &ment_a, &pool_a, NULL, &legs[0], 1, 100);
+  expect_parked("parked: a put counts", tbls, 1);
+  bepool_put(&tbls[2], 64, IP1, 80, &ment_a, &pool_b, NULL, &legs[1], 1, 100);
+  expect_parked("parked: a put on another worker's table counts in the sum", tbls, 2);
+  expect_int("parked: a put at the bound is refused",
+             bepool_put(&tbls[0], 1, IP1, 80, &ment_a, &pool_a, NULL, &legs[2], 1, 100), -1);
+  expect_parked("parked: a refused put does not count", tbls, 2);
+  expect_int("parked: a take that finds nothing",
+             bepool_get(&tbls[1], IP1, 80, &ment_a, &pool_a, NULL, &gen) == NULL, 1);
+  expect_parked("parked: a take that finds nothing does not count", tbls, 2);
+  expect_int("parked: a take", bepool_get(&tbls[0], IP1, 80, &ment_a, &pool_a, NULL, &gen) == &legs[0], 1);
+  expect_parked("parked: a take counts down", tbls, 1);
+  for (int i = 0; i < 3; i++) {
+    bepool_put(&tbls[1], 64, IP2, 80, &ment_a, &pool_a, NULL, &legs[10 + i], 1, 100);
+  }
+  expect_parked("parked: three more on a third table", tbls, 4);
+  expect_int("parked: the sweep takes three out by idle time",
+             bepool_sweep(&tbls[1], 1000, 1100, NULL, note_evict, &ev), 3);
+  expect_parked("parked: the sweep counts down by what it took out", tbls, 1);
+  bepool_put(&tbls[2], 64, IP1, 80, &ment_a, &pool_a, NULL, &legs[3], 1, 5000);
+  expect_parked("parked: one more beside the leg of pool b", tbls, 2);
+  expect_int("parked: the sweep takes the leg of pool b out by the rule",
+             bepool_sweep(&tbls[2], BEPOOL_IDLE_MS_MAX, 5050, dead_if_pool_b, note_evict, &ev), 1);
+  expect_parked("parked: the sweep by the rule counts down", tbls, 1);
+  expect_int("parked: a leg that was never parked does not leave", bepool_del(&tbls[2], IP1, 80, &legs[250]), 0);
+  expect_parked("parked: and does not count", tbls, 1);
+  expect_int("parked: a parked leg leaves by itself", bepool_del(&tbls[2], IP1, 80, &legs[3]), 1);
+  expect_parked("parked: and counts down", tbls, 0);
+  /* The two address records left empty go with a sweep. */
+  (void)bepool_sweep(&tbls[0], 1000, 6000, NULL, note_evict, &ev);
+  (void)bepool_sweep(&tbls[2], 1000, 6000, NULL, note_evict, &ev);
+}
+
 /* ---- two workers, each on its own table --------------------------------- */
 
 struct worker_arg {
@@ -708,6 +779,7 @@ main(void)
   peek_rows();
   unanswered_rows();
   table_rows();
+  parked_rows();
   worker_rows();
   ep_rows();
   printf("%d checks, %d failed\n", checks, failures);

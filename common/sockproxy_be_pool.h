@@ -20,6 +20,7 @@
 #define __SOCKPROXY_BE_POOL_H__
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -376,6 +377,7 @@ typedef struct bepool_addr {
 typedef struct {
   bepool_addr_t *b[BEPOOL_BUCKETS];
   uint64_t last_sweep_ms;
+  _Atomic uint32_t parked;   /* nodes in the lists; written by the owning worker only */
 } bepool_tbl_t;
 
 /* The calling worker's table, NULL for a thread that has none. */
@@ -383,6 +385,19 @@ static inline bepool_tbl_t *
 bepool_tbl_of(bepool_tbl_t *tbls, int n_workers, int worker)
 {
   return (tbls && worker >= 0 && worker < n_workers) ? &tbls[worker] : NULL;
+}
+
+/* The legs parked now on all workers: the sum of the tables' counts, read by
+ * any thread. No list is walked and no node is read. */
+static inline uint32_t
+bepool_tbls_parked(bepool_tbl_t *tbls, int n_workers)
+{
+  uint32_t n = 0;
+
+  for (int i = 0; tbls && i < n_workers; i++) {
+    n += atomic_load_explicit(&tbls[i].parked, memory_order_relaxed);
+  }
+  return n;
 }
 
 static inline bepool_addr_t *
@@ -436,6 +451,7 @@ bepool_put(bepool_tbl_t *t, uint32_t max_idle, uint32_t xip, uint16_t xport,
   n->next = a->lifo;
   a->lifo = n;
   a->idle++;
+  atomic_fetch_add_explicit(&t->parked, 1, memory_order_relaxed);
   return 0;
 }
 
@@ -453,6 +469,7 @@ bepool_unlink(bepool_tbl_t *t, uint32_t xip, uint16_t xport, const void *leg,
     if (leg ? n->leg == leg : (n->ment == ment && n->pool == pool && n->tls == tls)) {
       *pp = n->next;
       a->idle--;
+      atomic_fetch_sub_explicit(&t->parked, 1, memory_order_relaxed);
       found = n->leg;
       if (gen) {
         *gen = n->gen;
@@ -507,6 +524,7 @@ bepool_sweep(bepool_tbl_t *t, uint32_t idle_ms, uint64_t now_ms,
         if (now_ms - n->park_ms >= idle_ms || (dead && dead(n, arg))) {
           *pp = n->next;
           a->idle--;
+          atomic_fetch_sub_explicit(&t->parked, 1, memory_order_relaxed);
           evict(n->leg, n->gen, arg);
           free(n);
           n_out++;

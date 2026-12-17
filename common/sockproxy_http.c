@@ -6932,6 +6932,12 @@ proxy_bepool_leg_reset(proxy_fd_ent_t *leg)
   leg->ntb = leg->ntp = 0;
 }
 
+uint64_t
+proxy_bepool_parked_count(void)
+{
+  return bepool_tbls_parked(g_bepool_tbls, proxy_num_workers());
+}
+
 proxy_fd_ent_t *
 proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, int ep, uint32_t xip,
                   uint16_t xport, uint8_t protocol, void *ssl_ctx)
@@ -6972,6 +6978,7 @@ proxy_bepool_take(proxy_fd_ent_t *client, proxy_epval_t *pool, int ep, uint32_t 
     if (alive == BEPOOL_PEEK_ALIVE && !(leg->ssl && SSL_pending((SSL *)leg->ssl))) {
       leg->bepool_parked = 0;
       leg->bepool_taken = 1;
+      atomic_fetch_add_explicit(&global_stats.bepool_reuse, 1, memory_order_relaxed);
       proxy_bepool_leg_reset(leg);
       return leg;
     }
@@ -9133,6 +9140,9 @@ proxy_backend_leg_unanswered(proxy_fd_ent_t *pfe, int ssl_error,
             "the backend endpoint closed the connection before it answered") == 0) {
       cresp_note_local_answer(client);
       answered = PROXY_LEG_ANSWERED_H1;
+      if (pfe->bepool_taken) {
+        atomic_fetch_add_explicit(&global_stats.bepool_unanswered, 1, memory_order_relaxed);
+      }
     }
     /* The answer says Connection: close; a TLS client is told the stream
      * ended here, so it does not read the close that follows as a cut. */
@@ -9185,6 +9195,9 @@ proxy_backend_leg_ended_unanswered(proxy_fd_ent_t *pfe)
               ep, client->fd);
     if (proxy_send_backend_unreachable_forwarded(client,
             "the backend endpoint closed the connection before it answered") == 0) {
+      if (pfe->bepool_taken) {
+        atomic_fetch_add_explicit(&global_stats.bepool_unanswered, 1, memory_order_relaxed);
+      }
       cresp_note_local_answer(client);
     }
     /* The answer says Connection: close; a TLS client is told the stream

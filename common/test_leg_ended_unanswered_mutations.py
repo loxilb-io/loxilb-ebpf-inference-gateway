@@ -3,8 +3,10 @@
 test_leg_ended_unanswered.py red: a dropped guard (kernel answers, P/D rule,
 P/D in flight, HTTP/2, drain leg, whole request, answer begun, status,
 record, a named end, AI gateway, the mark of a leg taken from the backend
-pool), a missing TLS shutdown, and the call moved
-under PROXY_LOCK or dropped from proxy_pdestroy."""
+pool), a missing TLS shutdown, the call moved
+under PROXY_LOCK or dropped from proxy_pdestroy, and the count of that 502
+made for a leg that was not taken from the pool, here and in the TLS leg's
+function."""
 import os, subprocess, sys, tempfile
 from pathlib import Path
 root = Path(__file__).resolve().parent; h = (root / 'sockproxy_http.c').read_text()
@@ -22,7 +24,13 @@ C = '''  proxy_h2_backend_leg_end(pfe);
 
   PROXY_LOCK();
 '''
+N = '''            "the backend endpoint closed the connection before it answered") == 0) {
+      if (pfe->bepool_taken) {'''
+T = '''      answered = PROXY_LEG_ANSWERED_H1;
+      if (pfe->bepool_taken) {'''
 muts = {
+ 'a leg that was not taken is counted': (N, N.replace('pfe->bepool_taken', '1')),
+ 'the TLS function counts a leg that was not taken': (T, T.replace('pfe->bepool_taken', '1')),
  'answers by the kernel get a 502': (G, G.replace(' || client->resp_kernel', '')),
  'a P/D rule gets a 502': (G, G.replace('      client->pd_rule || ', '      ')),
  'a P/D request in flight gets a 502': (G, G.replace('client->pd_phase != PD_PHASE_NONE ||\n', '\n')),

@@ -340,6 +340,9 @@ proxy_metrics_snapshot_t proxy_get_metrics(void) {
     }
     snapshot.tls_hs_pending = proxy_tls_hs_pending();
     snapshot.tls_hs_evicted = atomic_load(&global_stats.tls_hs_evicted);
+    snapshot.bepool_reuse = atomic_load(&global_stats.bepool_reuse);
+    snapshot.bepool_idle = proxy_bepool_parked_count();
+    snapshot.bepool_unanswered = atomic_load(&global_stats.bepool_unanswered);
 
     return snapshot;
 }
