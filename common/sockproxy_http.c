@@ -6833,7 +6833,8 @@ pd_cleanup(proxy_fd_ent_t *fd_ent)
  * The rule and the table are sockproxy_be_pool.h; this is the proxy's side:
  * the values the rule is asked with, and what is done to a leg. Everything
  * here runs on the relay worker that owns the leg, and nothing here is
- * reached while the pool is off but the one test of the switch. */
+ * reached while the pool is off but the one test of the switch. The pool is
+ * on unless LLB_BACKEND_POOL is set to a value other than 1. */
 static bepool_cfg_t g_bepool;
 static bepool_tbl_t g_bepool_tbls[PROXY_MAX_THREADS];
 
@@ -6852,7 +6853,8 @@ proxy_bepool_init(void)
   bad = bepool_cfg_refused(v[0], v[1], v[2]);
   for (int i = 0; i < 3; i++) {
     if (bad & (1 << i)) {
-      log_warn("[BE_POOL] %s=%s is not accepted: the default applies", names[i], v[i]);
+      log_warn("[BE_POOL] %s=%s is not accepted: %s", names[i], v[i],
+               i == 0 ? "the pool is off" : "the default applies");
     }
   }
   log_info("[BE_POOL] backend connection pool %s, idle time %u ms, at most %u idle per endpoint "
