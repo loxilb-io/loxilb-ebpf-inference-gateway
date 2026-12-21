@@ -6,8 +6,10 @@
  * sockproxy_pool.c - the lifetime of a pool and the index the notify workers
  * read a listener's pools through (sockproxy_pool.h).
  */
+#include <arpa/inet.h>
 #include <stdatomic.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -254,6 +256,29 @@ index_hash(const char *s)
   return h;
 }
 
+/* Whether a request on the listener can be routed to another rule than the
+ * request before it, or to none: more than one rule, or one rule that names a
+ * host, a path or a model. A rule without them has the empty key or the
+ * listener's own "<VIP>:<port>" (llb_conv_nat2proxy). Kept in the index so
+ * that it changes only with the listener's rules. */
+static uint32_t
+index_routes_by_request(const proxy_map_ent_t *ent, const sp_pool_index_t *ix)
+{
+  char ab[INET_ADDRSTRLEN];
+  char self[64];
+  const char *key;
+
+  if (ix->n > 1)
+    return 1;
+  key = ix->first->ephash_key;
+  if (key[0] == '\0')
+    return 0;
+  if (!inet_ntop(AF_INET, &ent->key.xip, ab, sizeof(ab)))
+    return 1;
+  snprintf(self, sizeof(self), "%s:%u", ab, ntohs(ent->key.xport));
+  return strcmp(key, self) != 0;
+}
+
 static void
 index_free(sp_qsbr_work_t *w)
 {
@@ -295,6 +320,7 @@ sp_pool_index_publish(proxy_map_ent_t *ent)
         ix->n_wildcard++;
     }
     ix->first = ix->order[0];
+    ix->routes_by_request = index_routes_by_request(ent, ix);
   }
   old = atomic_exchange_explicit(&ent->val.pools, ix, memory_order_acq_rel);
   if (old)
