@@ -16267,18 +16267,6 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           }
         }
 
-        // DEBUG: Show first 200 bytes of accumulated data
-        if (pfe->rcv_off > 0) {
-          char data_preview[256];
-          size_t preview_len = pfe->rcv_off < 200 ? pfe->rcv_off : 200;
-          memcpy(data_preview, pfe->rcvbuf, preview_len);
-          data_preview[preview_len] = '\0';
-          // Replace non-printable with '.'
-          for (size_t i = 0; i < preview_len; i++) {
-            if (data_preview[i] < 32 || data_preview[i] > 126) data_preview[i] = '.';
-          }
-        }
-
         /* The routing parser decides on the fields its callbacks hand it,
          * and hands a field that spans two reads as two pieces. So it is
          * fed a head only once the framer, fed every read above, has seen
@@ -17129,15 +17117,9 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
 
       // HTTP/1.1 backend response - parse headers for session learning
       if (rc > 0) {
-        char preview[512];
-        int preview_len = rc < 400 ? rc : 400;
-        memcpy(preview, pfe->rcvbuf, preview_len);
-        preview[preview_len] = '\0';
-
-        // DIAGNOSTIC: Check if this looks like HTTP headers
-        if (pfe->rcv_off == 0 && rc > 10 &&
+        /* The head is copied only for session learning, its one reader. */
+        if (pfe->rcv_off == 0 && rc > 10 && pfe->needs_session_learning &&
             memcmp(pfe->rcvbuf, "HTTP/", 5) == 0) {
-          // This is the start of an HTTP response - log headers
           char *header_end = memmem(pfe->rcvbuf, (size_t)rc, "\r\n\r\n", 4);
           if (header_end) {
             size_t header_len = (header_end + 4) - (char *)pfe->rcvbuf;
@@ -17224,32 +17206,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                 pfe->needs_session_learning = 0;
               }
             }
-
-            // Check for Content-Length or Transfer-Encoding
-            if (strstr(headers, "Content-Length:")) {
-              log_trace("http-content-length fd=%d", fd);
-            }
-            if (strstr(headers, "Transfer-Encoding: chunked")) {
-              log_trace("http-chunked fd=%d", fd);
-            }
-            if (strstr(headers, "Content-Encoding: gzip")) {
-              log_trace("http-gzip fd=%d", fd);
-            }
           }
-        }
-
-        // Log as hex to see chunk framing clearly
-        for (int i = 0; i < preview_len && i < 200; i += 16) {
-          char hex_line[80];
-          char ascii_line[20] __attribute__((unused));  // P6: Mark unused to suppress warning
-          int line_len = (preview_len - i) < 16 ? (preview_len - i) : 16;
-
-          for (int j = 0; j < line_len; j++) {
-            sprintf(hex_line + j*3, "%02x ", (unsigned char)pfe->rcvbuf[i+j]);
-            ascii_line[j] = (pfe->rcvbuf[i+j] >= 32 && pfe->rcvbuf[i+j] < 127) ?
-                             pfe->rcvbuf[i+j] : '.';
-          }
-          ascii_line[line_len] = '\0';
         }
       }
     }
