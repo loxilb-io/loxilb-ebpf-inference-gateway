@@ -404,21 +404,10 @@ int
 sp_listener_routes_by_request(const proxy_map_ent_t *node)
 {
   const sp_pool_index_t *ix = sp_pool_index(node);
-  char ab[INET_ADDRSTRLEN];
-  char self[64];
-  const char *key;
 
   if (!ix || ix->n == 0)
     return 0;          /* no rule: the held arm routes the next request */
-  if (ix->n > 1)
-    return 1;
-  key = ix->first->ephash_key;
-  if (key[0] == '\0')
-    return 0;
-  if (!inet_ntop(AF_INET, &node->key.xip, ab, sizeof(ab)))
-    return 1;
-  snprintf(self, sizeof(self), "%s:%u", ab, ntohs(node->key.xport));
-  return strcmp(key, self) != 0;
+  return (int)ix->routes_by_request;   /* set when the index is published */
 }
 
 /* A pool reads the body when its rule names a model (the key's third field;

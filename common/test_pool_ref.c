@@ -27,6 +27,7 @@
  */
 #include <assert.h>
 #include <pthread.h>
+#include <arpa/inet.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -654,6 +655,44 @@ test_find_window(void)
   pthread_join(w, NULL);
 }
 
+/* A listener's "routes by request" is the published index's: set when an
+ * index is built, kept when one cannot be. */
+static void
+test_index_routes_by_request(void)
+{
+  proxy_map_ent_t ent = { 0 };
+  uint64_t base = live();
+  proxy_epval_t *a = new_pool("10.0.0.1:8080");
+  proxy_epval_t *b = new_pool("h.example");
+  proxy_epval_t *c = new_pool("");
+  int rc;
+
+  inet_pton(AF_INET, "10.0.0.1", &ent.key.xip);
+  ent.key.xport = htons(8080);
+  assert(sp_pool_link(&ent, a) == 0);
+  CHECK(sp_pool_index(&ent)->routes_by_request == 0, "one rule keyed by the listener: no");
+  assert(sp_pool_link(&ent, b) == 0);
+  CHECK(sp_pool_index(&ent)->routes_by_request == 1, "two rules: yes");
+  fail_alloc = 1;
+  rc = sp_pool_unlink(&ent, b);
+  fail_alloc = 0;
+  CHECK(rc == -1 && sp_pool_index(&ent)->n == 2 && sp_pool_index(&ent)->routes_by_request == 1,
+        "a delete whose index cannot be built keeps the published index's answer");
+  assert(sp_pool_link(&ent, c) == 0);
+  CHECK(sp_pool_index(&ent)->n == 2 && sp_pool_index(&ent)->routes_by_request == 1,
+        "the next index: two rules, yes");
+  assert(sp_pool_unlink(&ent, c) == 0);
+  CHECK(sp_pool_index(&ent)->n == 1 && sp_pool_index(&ent)->routes_by_request == 0,
+        "back to the listener's own rule: no");
+  assert(sp_pool_unlink(&ent, a) == 0);
+  b = new_pool("h.example");
+  assert(sp_pool_link(&ent, b) == 0);
+  CHECK(sp_pool_index(&ent)->routes_by_request == 1, "one rule with a host: yes");
+  assert(sp_pool_unlink(&ent, b) == 0);
+  drain();
+  CHECK(live() == base && sp_pool_index(&ent) == NULL, "all freed");
+}
+
 int
 main(void)
 {
@@ -671,6 +710,7 @@ main(void)
   test_peek_across_threads();
   test_index();
   test_index_not_built();
+  test_index_routes_by_request();
 
   /* From here the reclaimer runs the deferred work. */
   assert(sp_qsbr_start() == 0);
