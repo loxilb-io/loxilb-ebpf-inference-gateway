@@ -10426,17 +10426,32 @@ setup_proxy_leg_accel(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe,
 #endif
 }
 
-/* A refusal that ends the client's connection. The socket's teardown comes
- * with a later event, and a read already queued is handled before it: so the
- * connection is latched (the read entry of handle_client_data turns every
- * later read away) and the refused bytes are dropped from the buffer, before
- * the socket is shut. */
+/* A refusal that ends the client's connection: nothing more is read from
+ * this client. The socket's teardown comes with a later event, and a read
+ * already queued is handled before it: the latch (the read entry of
+ * handle_client_data turns every later read away) and the emptied buffer keep
+ * that read from being parsed and relayed. Both belong to the worker that
+ * owns the descriptor; a refusal on another thread (the listener's, for a
+ * rule whose backend path is set up at accept) leaves them alone. */
 static void
-sp_client_refused_close(proxy_fd_ent_t *pfe)
+sp_client_refused_latch(proxy_fd_ent_t *pfe)
 {
+  int owner = notify_owner_thr(proxy_struct->ns, pfe->fd);
+
+  if (owner < 0 || owner != notify_worker_id()) {
+    log_debug("[REFUSED] fd=%d not latched: owner worker %d, refused on worker %d",
+              pfe->fd, owner, notify_worker_id());
+    return;
+  }
   pfe->rcv_off = 0;
   pfe->parsed_off = 0;
   pfe->ai_gw_denied = 1;
+}
+
+static void
+sp_client_refused_close(proxy_fd_ent_t *pfe)
+{
+  sp_client_refused_latch(pfe);
   shutdown(pfe->fd, SHUT_RDWR);
 }
 
@@ -12141,7 +12156,7 @@ sp_h1_stream_model_unresolvable(int fd, proxy_fd_ent_t *pfe)
             ml ? ml : sizeof(model_late) - 1) != 0)
       log_error("[JSON_STREAM_MODEL] fd=%d failed to send "
                 "complete bounded 400 response", fd);
-    sp_client_refused_close(pfe);
+    sp_client_refused_latch(pfe);
     log_debug("[JSON_STREAM_MODEL] fd=%d no complete top-level "
              "model within %u buffered body bytes", fd,
              SP_JSON_ROUTE_PREFIX_MAX);
@@ -14719,7 +14734,7 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
       if (g == SP_FC_H1_KEPT)
         return SP_FWD_KEPT;
       if (g != 0) {
-        sp_client_refused_close(pfe);
+        sp_client_refused_latch(pfe);
         return SP_FWD_RESTART;
       }
     }

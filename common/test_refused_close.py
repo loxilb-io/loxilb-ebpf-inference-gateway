@@ -8,10 +8,17 @@ first; unless the refusal latched the connection, that read is parsed as a new
 request, or relayed with the refused request's bytes still in the buffer.
 
 Rows:
-  HELPER     sp_client_refused_close (the production function, compiled
-             against stubs): the buffer offsets are zeroed and the latch is
-             set before the socket is shut, and 64 queued read events are
-             all turned away at the read entry of handle_client_data.
+  HELPER     sp_client_refused_close and sp_client_refused_latch (the
+             production functions, compiled against stubs): on the worker
+             that owns the descriptor the buffer offsets are zeroed and the
+             latch is set before the socket is shut, and 64 queued read
+             events are all turned away at the read entry of
+             handle_client_data. On any other thread (HELPER-NOT-OWNER, and
+             HELPER-NO-WORKER for a thread that is no worker) the three
+             fields are left as they are and the socket is still shut.
+             LATCH-OWNER: the latch alone sets them and shuts nothing.
+             CLOSE-SHAPE: the close is the latch and the shutdown, and
+             writes no field itself.
   SITE-*     each refusal that ends the connection closes through it:
              the failure exits of setup_proxy_path (no endpoint among
              them), the framer's 400 with nothing owed, a model that cannot
@@ -26,6 +33,10 @@ Rows:
              of the client read path is on the list below, with the reason
              it needs no latch. A new one fails this row until it is either
              routed through the helper or listed.
+
+The two sites whose sender has shut the socket already (a model that cannot
+be found in a streamed body, the capacity exit on a kept backend connection)
+call the latch alone.
 """
 import os
 from pathlib import Path
@@ -38,6 +49,7 @@ import tempfile
 root = Path(__file__).resolve().parent
 source = (root / "sockproxy_http.c").read_text()
 HELPER = "sp_client_refused_close"
+LATCHER = "sp_client_refused_latch"
 BARE = re.compile(r"(?<![A-Za-z_])shutdown\(pfe->fd,\s*SHUT_RDWR\)")
 LATCH = re.compile(r"pfe->ai_gw_denied\s*=\s*1;")
 failed = []
@@ -61,27 +73,42 @@ def between(text, begin, end):
     return text[i:j + len(end)] if j >= 0 else None
 
 
-# ---- HELPER: the production function and the production read-entry guard
+# ---- HELPER: the production functions and the production read-entry guard
 decl = "static void\n%s(proxy_fd_ent_t *pfe)" % HELPER
+latch_decl = "static void\n%s(proxy_fd_ent_t *pfe)" % LATCHER
+CASES = (("HELPER", "owner", "offsets zeroed and latch set before the shutdown; 64 queued reads turned away"),
+         ("HELPER-NOT-OWNER", "other", "on another worker the three fields are untouched and the socket is shut"),
+         ("HELPER-NO-WORKER", "none", "on a thread that is no worker, with no owner known, the same"),
+         ("LATCH-OWNER", "latch", "the latch alone sets the three fields and shuts nothing"))
 if decl not in source:
-    row("HELPER", False, "no %s in sockproxy_http.c" % HELPER)
+    for name, _, what in CASES:
+        row(name, False, "no %s in sockproxy_http.c" % HELPER)
 else:
     start = source.index("int\nhandle_client_data(")
     start = source.index("  if (!pfe->odir && pfe->ai_gw_denied)", start)
     guard = source[start:source.index("\n\n", start)]
-    fixture = r'''
+    has_latch = latch_decl in source
+    fixture = r"""
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #define SHUT_RDWR 2
 typedef struct { int fd, odir; uint8_t ai_gw_denied; size_t rcv_off, parsed_off; } proxy_fd_ent_t;
+static struct { void *ns; } proxy_ctx, *proxy_struct = &proxy_ctx;
+static int owner_thr, worker_id;        /* what the notifier answers */
 static proxy_fd_ent_t *closing;
-static unsigned shut, parsed;
+static unsigned shut, parsed, skipped, latched_at_shut;
+__attribute__((unused)) static int notify_owner_thr(void *ctx, int fd) {
+  assert(ctx == proxy_struct->ns && fd == closing->fd);
+  return owner_thr;
+}
+__attribute__((unused)) static int notify_worker_id(void) { return worker_id; }
+#define log_debug(...) (skipped++)
 static int shutdown(int fd, int how) {
   assert(how == SHUT_RDWR && fd == closing->fd);
-  /* latched and emptied BEFORE the socket is shut */
-  assert(closing->ai_gw_denied == 1 && closing->rcv_off == 0 && closing->parsed_off == 0);
+  latched_at_shut = closing->ai_gw_denied == 1 && closing->rcv_off == 0 && closing->parsed_off == 0;
   shut++;
   return 0;
 }
@@ -91,29 +118,63 @@ static int read_event(proxy_fd_ent_t *pfe) {
   parsed++;
   return 0;
 }
-int main(void) {
+int main(int argc, char **argv) {
   proxy_fd_ent_t c = { .fd = 70, .rcv_off = 417, .parsed_off = 212 };
+  const char *arm = argc > 1 ? argv[1] : "";
   closing = &c;
-  assert(read_event(&c) == 0 && parsed == 1);      /* control: an open connection is read */
-  sp_client_refused_close(&c);
-  assert(shut == 1 && c.ai_gw_denied == 1 && c.rcv_off == 0 && c.parsed_off == 0);
-  parsed = 0;
-  for (int e = 0; e < 64; e++) assert(read_event(&c) == -1);
-  assert(parsed == 0);
-  proxy_fd_ent_t b = { .fd = 71, .odir = 1, .ai_gw_denied = 1 };
-  assert(read_event(&b) == 0 && parsed == 1);      /* a backend leg is never gated by the latch */
-  return 0;
+  if (!strcmp(arm, "owner")) {
+    owner_thr = 1; worker_id = 1;
+    assert(read_event(&c) == 0 && parsed == 1);    /* control: an open connection is read */
+    sp_client_refused_close(&c);
+    /* latched and emptied BEFORE the socket is shut */
+    assert(shut == 1 && latched_at_shut && skipped == 0);
+    assert(c.ai_gw_denied == 1 && c.rcv_off == 0 && c.parsed_off == 0);
+    parsed = 0;
+    for (int e = 0; e < 64; e++) assert(read_event(&c) == -1);
+    assert(parsed == 0);
+    proxy_fd_ent_t b = { .fd = 71, .odir = 1, .ai_gw_denied = 1 };
+    assert(read_event(&b) == 0 && parsed == 1);    /* a backend leg is never gated by the latch */
+    return 0;
+  }
+  if (!strcmp(arm, "other") || !strcmp(arm, "none")) {
+    /* the listener's thread (worker 2 of two relay workers), or a thread
+     * that is no worker asking about a descriptor the notifier cannot place */
+    owner_thr = arm[0] == 'o' ? 0 : -1; worker_id = arm[0] == 'o' ? 2 : -1;
+    sp_client_refused_close(&c);
+    assert(shut == 1 && !latched_at_shut);
+    assert(c.ai_gw_denied == 0 && c.rcv_off == 417 && c.parsed_off == 212);
+    assert(skipped == 1);                          /* and it says so, once */
+    assert(read_event(&c) == 0 && parsed == 1);    /* the owner goes on reading until the teardown */
+    return 0;
+  }
+#ifdef HAVE_LATCH
+  if (!strcmp(arm, "latch")) {
+    owner_thr = 1; worker_id = 1;
+    sp_client_refused_latch(&c);
+    assert(shut == 0 && skipped == 0);
+    assert(c.ai_gw_denied == 1 && c.rcv_off == 0 && c.parsed_off == 0);
+    return 0;
+  }
+#endif
+  return 2;
 }
-'''.replace("/* PRODUCTION_HELPER */", func(decl)).replace("/* PRODUCTION_GUARD */", guard)
+""".replace("/* PRODUCTION_HELPER */", (func(latch_decl) if has_latch else "") + func(decl)
+            ).replace("/* PRODUCTION_GUARD */", guard)
     with tempfile.TemporaryDirectory(prefix="refused-close-") as directory:
         test = Path(directory) / "test.c"
         binary = Path(directory) / "test"
         test.write_text(fixture)
         built = subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
-            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-            str(test), "-o", str(binary)])
-        ran = built.returncode == 0 and subprocess.run([str(binary)]).returncode == 0
-    row("HELPER", ran, "offsets zeroed and latch set before the shutdown; 64 queued reads turned away")
+            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"] +
+            (["-DHAVE_LATCH"] if has_latch else []) + [str(test), "-o", str(binary)])
+        for name, arm, what in CASES:
+            ran = built.returncode == 0 and subprocess.run([str(binary), arm]).returncode == 0
+            row(name, ran, what)
+    close = func(decl)
+    row("CLOSE-SHAPE", has_latch and LATCHER + "(pfe);" in close and bool(BARE.search(close)) and
+        close.index(LATCHER + "(pfe);") < BARE.search(close).start() and "pfe->rcv_off" not in close and
+        "pfe->parsed_off" not in close and not LATCH.search(close),
+        "the close is the latch, then the shutdown; it writes no field itself")
 
 # ---- SITE-*: (name, the function, where the refusal's close begins, where it ends)
 SITES = [
@@ -156,17 +217,22 @@ SITES = [
     ("SITE-FWD-FOR-RELAY", "int\nhandle_client_data(",
      "a request begins in a relayed read whose heads", "return -1;"),
 ]
+# The two sites whose sender has shut the socket already call the latch alone.
+LATCH_ONLY = ("SITE-MODEL-EARLY", "SITE-KEPT-LEG-CAPACITY")
 for name, decl, begin, end in SITES:
     part = between(func(decl), begin, end)
     if part is None:
         row(name, False, "the site was not found by its text")
         continue
     # The model refusal keeps its own sender, which shuts the socket; the
-    # helper follows it and latches the connection.
+    # latch follows it.
     own = BARE.search(part) or (name != "SITE-MODEL-EARLY" and "_and_shutdown(" in part)
-    row(name, HELPER + "(pfe);" in part and not own,
-        "closes through %s, with no shutdown of its own" % HELPER
-        if name != "SITE-MODEL-EARLY" else "%s follows its sender" % HELPER)
+    if name in LATCH_ONLY:
+        row(name, LATCHER + "(pfe);" in part and HELPER + "(pfe);" not in part and not own,
+            "%s alone: its sender has shut the socket" % LATCHER)
+    else:
+        row(name, HELPER + "(pfe);" in part and not own,
+            "closes through %s, with no shutdown of its own" % HELPER)
 # What stood before a close stays before it: the TLS close notify of the
 # no-endpoint path, the model path's own sender, the endpoint release of the
 # mTLS path.
@@ -174,7 +240,8 @@ for name, site, before in (("SITE-NO-ENDPOINT-TLS", 0, "SSL_shutdown(pfe->ssl)")
                            ("SITE-MODEL-EARLY-SENDER", 2, "proxy_send_local_response_and_shutdown("),
                            ("SITE-MTLS-CN-RELEASE", 8, "proxy_destroy_eps(pfe->fd, &ep_sel)")):
     part = between(func(SITES[site][1]), SITES[site][2], SITES[site][3]) or ""
-    row(name, before in part and HELPER in part and part.index(before) < part.index(HELPER),
+    after = LATCHER if SITES[site][0] in LATCH_ONLY else HELPER
+    row(name, before in part and after in part and part.index(before) < part.index(after),
         "%s is still written before the close" % before.split("(")[0])
 
 # ---- SENDER-*

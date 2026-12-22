@@ -26,8 +26,9 @@ def func(decl):
 
 
 refuse = func("static int\nsp_h1_framing_refuse(")
-# The close of a refusal with nothing owed: it latches the connection too.
-refused_close = func("static void\nsp_client_refused_close(")
+# The close of a refusal with nothing owed: it latches the connection too,
+# on the worker that owns the descriptor (the fixture's caller is the owner).
+refused_close = func("static void\nsp_client_refused_latch(") + func("static void\nsp_client_refused_close(")
 # What is queued for the client decides "an answer is owed" too, where the
 # tree has it; the request ID's snapshot is forgotten as a request begin does.
 has_txq = "static int\nsp_client_tx_queued(" in source
@@ -109,6 +110,9 @@ static void proxy_record_local_deny(proxy_fd_ent_t *pfe, int stage, int s, const
 static long sp_raw_refusal_write(proxy_fd_ent_t *pfe, const void *b, size_t n, int f, int st) {
   (void)pfe; (void)b; (void)f; (void)st; writes++; return (long)n;
 }
+static struct { void *ns; } proxy_ctx, *proxy_struct = &proxy_ctx;
+static int notify_owner_thr(void *ctx, int fd) { (void)ctx; (void)fd; return 0; }
+static int notify_worker_id(void) { return 0; }
 /* PRODUCTION_REFUSED_CLOSE */
 /* PRODUCTION_REFUSE */
 /* PRODUCTION_END_OWED */

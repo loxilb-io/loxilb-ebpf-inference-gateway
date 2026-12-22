@@ -1782,14 +1782,14 @@ struct proxy_fd_ent {
   char     adm_objective_req[64];     // with adm_objective_denied: what was asked for and not given
                                       // (obj_hint is reset when the request is forwarded; this copy
                                       // lasts until the response head)
-  uint8_t  ai_gw_denied;              // 1 = the AI gate refused this request (response already sent,
-                                      // socket shut down). Read after llhttp_execute to keep a policy
-                                      // denial out of the parse-error fallback, which relays the buffer
-                                      // raw to a backend -- the exact path a denial must never take.
-                                      // Also set, on any rule kind, when a request is refused while an
-                                      // earlier answer is still owed (sp_h1_framing_refuse,
-                                      // sp_l7_end_owed): it then means only "read nothing more from this
-                                      // client"; nothing that counts, records or tears down reads it.
+  uint8_t  ai_gw_denied;              // 1 = nothing more is read from this client, on any rule kind:
+                                      // the read entry of handle_client_data turns every later read
+                                      // away, and after llhttp_execute it keeps a refusal out of the
+                                      // parse-error fallback, which relays the buffer raw to a backend.
+                                      // Set by the AI gate's and the MCP refusal senders, by a refusal
+                                      // while an earlier answer is owed (sp_h1_framing_refuse,
+                                      // sp_l7_end_owed) and by sp_client_refused_latch on the fd's own
+                                      // worker. Nothing that counts, records or tears down reads it.
   uint8_t  ai_gw_stream_gated;        // 1 = the AI gate already admitted this STREAMED request at the
                                       // dispatch site (the parser never completes a streamed body, so
                                       // on_message_complete cannot run it). Cleared at the request
