@@ -185,6 +185,9 @@ jobs:
       - name: A request's header block is edited once and a body read never (request framer state, header edits; ASan + UBSan)
         run: make -C common test_creq
 
+      - name: A refusal that ends the client's connection latches it, so no later read is parsed or relayed (ASan + UBSan)
+        run: make -C common test_refused_close
+
       - name: The request framer and the routing parser end every head and request at the same byte (ASan + UBSan)
         run: make -C common test_h1agree
 

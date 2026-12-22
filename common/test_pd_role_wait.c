@@ -152,6 +152,7 @@ static const char *proxy_origin_ip(proxy_fd_ent_t *p) { return p->l7_peer_ip; }
 static int proxy_origin_trusted_hops(proxy_fd_ent_t *p) { (void)p; return 0; }
 static void cresp_note_local_answer(proxy_fd_ent_t *p) { (void)p; }
 static void sp_h1_kept_request_reset(proxy_fd_ent_t *p) { (void)p; }
+static void sp_client_refused_close(proxy_fd_ent_t *p) { (void)p; }
 
 #include "test_pd_role_wait.gen.c"
 
