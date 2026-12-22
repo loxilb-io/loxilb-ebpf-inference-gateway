@@ -10426,6 +10426,35 @@ setup_proxy_leg_accel(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe,
 #endif
 }
 
+/* A refusal that ends the client's connection: nothing more is read from
+ * this client. The socket's teardown comes with a later event, and a read
+ * already queued is handled before it: the latch (the read entry of
+ * handle_client_data turns every later read away) and the emptied buffer keep
+ * that read from being parsed and relayed. Both belong to the worker that
+ * owns the descriptor; a refusal on another thread (the listener's, for a
+ * rule whose backend path is set up at accept) leaves them alone. */
+static void
+sp_client_refused_latch(proxy_fd_ent_t *pfe)
+{
+  int owner = notify_owner_thr(proxy_struct->ns, pfe->fd);
+
+  if (owner < 0 || owner != notify_worker_id()) {
+    log_debug("[REFUSED] fd=%d not latched: owner worker %d, refused on worker %d",
+              pfe->fd, owner, notify_worker_id());
+    return;
+  }
+  pfe->rcv_off = 0;
+  pfe->parsed_off = 0;
+  pfe->ai_gw_denied = 1;
+}
+
+static void
+sp_client_refused_close(proxy_fd_ent_t *pfe)
+{
+  sp_client_refused_latch(pfe);
+  shutdown(pfe->fd, SHUT_RDWR);
+}
+
 static int
 setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const char *flt_url)
 {
@@ -10578,7 +10607,7 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     }
     pfe->lb_err_body_sent = 0;
     proxy_destroy_eps(pfe->fd, &ep_sel);
-    shutdown(pfe->fd, SHUT_RDWR);
+    sp_client_refused_close(pfe);
     return -1;
   }
 
@@ -10670,7 +10699,7 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
       }
 #endif /* HAVE_DP_GPU_ROUTING */
 
-      shutdown(pfe->fd, SHUT_RDWR);
+      sp_client_refused_close(pfe);
       return -1;
     }
 
@@ -10867,7 +10896,7 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
       }
 #endif /* HAVE_DP_GPU_ROUTING */
 
-      shutdown(pfe->fd, SHUT_RDWR);
+      sp_client_refused_close(pfe);
       log_error("failed to add epcfd %d", ep_cfd);
       return -1;
     }
@@ -10879,7 +10908,7 @@ setup_proxy_path(smap_key_t *key, smap_key_t *rkey, proxy_fd_ent_t *pfe, const c
     if (mtls_validate_client_cn((SSL *)pfe->ssl, pfe, tepval) != 0) {
       log_info("[mTLS] Client certificate validation failed for fd=%d", pfe->fd);
       proxy_destroy_eps(pfe->fd, &ep_sel);
-      shutdown(pfe->fd, SHUT_RDWR);
+      sp_client_refused_close(pfe);
       return -1;
     }
   }
@@ -11205,7 +11234,7 @@ sp_h1_send_capacity_deny(proxy_fd_ent_t *pfe, int status, const char *code,
       log_error("[AIGateway] fd=%d failed to send complete bounded %d "
                 "capacity refusal", pfe->fd, status);
   } else {
-    shutdown(pfe->fd, SHUT_RDWR);
+    sp_client_refused_close(pfe);
   }
   pfe->lb_err_body_sent = 1;
   return rc;
@@ -11417,7 +11446,7 @@ sp_fc_h1_refuse(proxy_fd_ent_t *pfe, proxy_epval_t *tepval, fc_verdict_t v,
                                fc->cfg.llmd_headers ? sp_llmd_reason_of(code) : NULL) != 0 && keep) {
     /* A refusal cut short leaves the connection mid-response: it cannot
      * carry the next request. */
-    shutdown(pfe->fd, SHUT_RDWR);
+    sp_client_refused_close(pfe);
     keep = 0;
   }
   ai_gw_record_capacity_deny(proxy_request_id(pfe), notify_worker_id(),
@@ -12127,6 +12156,7 @@ sp_h1_stream_model_unresolvable(int fd, proxy_fd_ent_t *pfe)
             ml ? ml : sizeof(model_late) - 1) != 0)
       log_error("[JSON_STREAM_MODEL] fd=%d failed to send "
                 "complete bounded 400 response", fd);
+    sp_client_refused_latch(pfe);
     log_debug("[JSON_STREAM_MODEL] fd=%d no complete top-level "
              "model within %u buffered body bytes", fd,
              SP_JSON_ROUTE_PREFIX_MAX);
@@ -14703,8 +14733,10 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
       }
       if (g == SP_FC_H1_KEPT)
         return SP_FWD_KEPT;
-      if (g != 0)
+      if (g != 0) {
+        sp_client_refused_latch(pfe);
         return SP_FWD_RESTART;
+      }
     }
   } else {
     // Setup backend connection. The request is framed and held in rcvbuf,
@@ -14786,7 +14818,7 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
       if (!pfe->http_hdrs_done || sp_fwd_for_apply(pfe, pfe->rcvbuf, &ff_len) < 0) {
         log_debug("[FWD_FOR] fd=%d the request heads cannot be rewritten whole: "
                   "nothing forwarded, closing", pfe->fd);
-        shutdown(pfe->fd, SHUT_RDWR);
+        sp_client_refused_close(pfe);
         return SP_FWD_RESTART;
       }
       pfe->rcv_off = ff_len;
@@ -15561,7 +15593,7 @@ sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
   proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
   sp_raw_refusal_write(pfe, smuggle_400, sizeof(smuggle_400) - 1,
                        MSG_NOSIGNAL, AI_GW_STAGE_FRAMING);
-  shutdown(pfe->fd, SHUT_RDWR);
+  sp_client_refused_close(pfe);
   return -1;
 }
 
@@ -16021,7 +16053,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if (ff_ends < 0 || pfe->rfd[0] <= 0) {
           log_debug("[FWD_FOR] fd=%d the rest of a request whose head has gone: %s, closing",
                     pfe->fd, ff_ends < 0 ? "does not parse" : "no backend leg");
-          shutdown(pfe->fd, SHUT_RDWR);
+          sp_client_refused_close(pfe);
           return -1;
         }
         if (ff_take > 0) {
@@ -16135,7 +16167,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         } else if (held_act == SP_HELD_SHUT) {
           log_debug("[HELD] fd=%d the rule's pool is gone and a read that ends a request "
                     "begins the next: not relayed, closing", pfe->fd);
-          shutdown(pfe->fd, SHUT_RDWR);
+          sp_client_refused_close(pfe);
           return -1;
         } else if (held_act == SP_HELD_END) {
           int end_now;
@@ -16223,7 +16255,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             /* The -1 alone only ends this read: the notifier restarts its
              * loop with the event consumed, and the next byte would arm the
              * deadline again. The shutdown is what closes. */
-            shutdown(pfe->fd, SHUT_RDWR);
+            sp_client_refused_close(pfe);
             return -1;  /* partial headers dropped at the deadline */
           }
         }
@@ -16296,7 +16328,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                                                      pfe->creq_held_since, time(NULL));
         if (creq_block_held_expired(pfe->creq_held_since, time(NULL),
               (proxy_hdr_deadline_ms((proxy_map_ent_t *)pfe->head) + 999) / 1000)) {
-          shutdown(pfe->fd, SHUT_RDWR);
+          sp_client_refused_close(pfe);
           return -1;
         }
 
@@ -16938,7 +16970,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                        pfe->http_pok, pfe->http_hok, pfe->http_body_complete, pfe->http_content_length);
               log_error("   Parsed: %zu bytes, Content-Length: %zu, Body complete: %d",
                        pfe->parsed_off, pfe->http_content_length, pfe->http_body_complete);
-              shutdown(pfe->fd, SHUT_RDWR);   /* the -1 alone only ends this read */
+              sp_client_refused_close(pfe);   /* the -1 alone only ends this read */
               return -1; // Restart
             }
           }
@@ -16997,7 +17029,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                                       "bad_request");
               sp_raw_refusal_write(pfe, smuggle_400, sizeof(smuggle_400) - 1,
                                    MSG_NOSIGNAL, AI_GW_STAGE_FRAMING);
-              shutdown(pfe->fd, SHUT_RDWR);
+              sp_client_refused_close(pfe);
               log_debug("[AIGateway] fd=%d parse error on an enforcing "
                        "service — refused before admission (no raw relay)",
                        pfe->fd);
@@ -17082,7 +17114,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
             sp_raw_refusal_write(pfe, fwd_for_400, sizeof(fwd_for_400) - 1,
                                  MSG_NOSIGNAL, AI_GW_STAGE_FRAMING);
-            shutdown(pfe->fd, SHUT_RDWR);
+            sp_client_refused_close(pfe);
             log_debug("[FWD_FOR] fd=%d parse error on a rule that writes "
                       "X-Forwarded-*: refused, nothing relayed", pfe->fd);
             return -1;
@@ -17237,7 +17269,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                   fd, esvc, (ssize_t)rc);
         /* The return alone only ends this read; the shutdown is what
          * closes, as on the other refusals of this loop. */
-        shutdown(pfe->fd, SHUT_RDWR);
+        sp_client_refused_close(pfe);
         return -1;
       }
       /* A rule with forwarded_for: its X-Forwarded-* are written below. */
@@ -17280,7 +17312,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if (!pfe->creq_blk.hdr_block || sp_fwd_for_apply(pfe, pfe->rcvbuf, &ff_len) < 0) {
           log_debug("[FWD_FOR] fd=%d a request begins in a relayed read whose heads "
                     "cannot be rewritten whole: closing, nothing relayed", fd);
-          shutdown(pfe->fd, SHUT_RDWR);
+          sp_client_refused_close(pfe);
           return -1;
         }
         rc = (ssize_t)ff_len;

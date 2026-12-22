@@ -26,6 +26,9 @@ def func(decl):
 
 
 refuse = func("static int\nsp_h1_framing_refuse(")
+# The close of a refusal with nothing owed: it latches the connection too,
+# on the worker that owns the descriptor (the fixture's caller is the owner).
+refused_close = func("static void\nsp_client_refused_latch(") + func("static void\nsp_client_refused_close(")
 # What is queued for the client decides "an answer is owed" too, where the
 # tree has it; the request ID's snapshot is forgotten as a request begin does.
 has_txq = "static int\nsp_client_tx_queued(" in source
@@ -70,7 +73,7 @@ enum llhttp_errno { HPE_OK = 0, HPE_INVALID_METHOD = 6 };
 typedef struct {
   int fd, odir, ai_gw_mode;
   uint8_t ai_gw_denied;
-  size_t rcv_off;
+  size_t rcv_off, parsed_off;
   _Atomic uint32_t cresp_forwarded, cresp_completed;
   void *cache_head;              /* client-bound bytes queued in the gateway */
   int cache_draining;
@@ -107,6 +110,10 @@ static void proxy_record_local_deny(proxy_fd_ent_t *pfe, int stage, int s, const
 static long sp_raw_refusal_write(proxy_fd_ent_t *pfe, const void *b, size_t n, int f, int st) {
   (void)pfe; (void)b; (void)f; (void)st; writes++; return (long)n;
 }
+static struct { void *ns; } proxy_ctx, *proxy_struct = &proxy_ctx;
+static int notify_owner_thr(void *ctx, int fd) { (void)ctx; (void)fd; return 0; }
+static int notify_worker_id(void) { return 0; }
+/* PRODUCTION_REFUSED_CLOSE */
 /* PRODUCTION_REFUSE */
 /* PRODUCTION_END_OWED */
 #ifdef HAVE_HEAD_REFUSE
@@ -161,12 +168,12 @@ int main(void) {
   owed("R2 AI-gateway rule, held", 1, 1, 1);
 #endif
   /* control: nothing owed, a plain rule - the 400 as before, counted once as
-   * a local answer, no AI-gateway deny record */
+   * a local answer, no AI-gateway deny record; the connection is latched */
   proxy_fd_ent_t p = { .fd = 71 };
   atomic_store(&p.cresp_forwarded, 1); atomic_store(&p.cresp_completed, 1);
   reset();
   assert(sp_h1_framing_refuse(&p, CREQ_REFUSE, HPE_INVALID_METHOD, 1) == -1);
-  assert(notes == 1 && denies == 0 && writes == 1 && shut_rdwr == 1 && p.ai_gw_denied == 0);
+  assert(notes == 1 && denies == 0 && writes == 1 && shut_rdwr == 1 && p.ai_gw_denied == 1);
   /* the same on an AI-gateway rule records the framing deny */
   proxy_fd_ent_t a = { .fd = 72, .ai_gw_mode = 1 };
   atomic_store(&a.cresp_forwarded, 1); atomic_store(&a.cresp_completed, 1);
@@ -261,6 +268,7 @@ int main(void) {
 fixture = (fixture.replace("/* PRODUCTION_RID_DONE */", rid_done)
            .replace("/* PRODUCTION_RID_BEGIN */", rid_begin)
            .replace("/* PRODUCTION_TXQ */", txq)
+           .replace("/* PRODUCTION_REFUSED_CLOSE */", refused_close)
            .replace("/* PRODUCTION_REFUSE */", refuse)
            .replace("/* PRODUCTION_END_OWED */", end_owed)
            .replace("/* PRODUCTION_OWED_BEFORE */", owed_before)

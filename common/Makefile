@@ -642,6 +642,12 @@ check_creq_refuse_order:
 	CC="$(CC)" python3 test_creq_owed_latch.py
 	$(MAKE) test_pfec
 
+# A refusal that ends the client's connection latches it: no later read of
+# that client is parsed or relayed.
+.PHONY: test_refused_close
+test_refused_close:
+	CC="$(CC)" python3 test_refused_close.py
+
 # An L7 policy decides every request on its listener (mutation-tested).
 .PHONY: check_l7_every_request
 check_l7_every_request:

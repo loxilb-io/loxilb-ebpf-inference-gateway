@@ -58,7 +58,7 @@ def checks(srcs):
     out.append(("the boundary arm comes ahead of the P/D, EPP and gate re-arm arms",
                 arm >= 0 and pd > arm and epp > arm and rearm > arm))
     call = re.search(r"sp_held_boundary\((.*?)\);", body, re.S)
-    shut = re.search(r"held_act == SP_HELD_SHUT\)\s*\{[^}]*shutdown\(pfe->fd, SHUT_RDWR\);\s*return -1;", body)
+    shut = re.search(r"held_act == SP_HELD_SHUT\)\s*\{[^}]*sp_client_refused_close\(pfe\);\s*return -1;", body)
     out.append(("the boundary arm reads at_start and rd_msgs, and shuts a read that begins a request mid-request",
                 bool(call) and "pfe->creq_blk.at_start" in call.group(1) and
                 "pfe->creq_blk.rd_msgs > 0" in call.group(1) and
