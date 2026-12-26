@@ -1500,6 +1500,17 @@ test_stripinterim: sockproxy_http.c test_resp_strip_interim.py sockproxy_h1_hdr.
 test_stripapikey: sockproxy_http.c sockproxy_ai_security.c test_resp_strip_api_key_interim.py sockproxy_h1_hdr.h sockproxy_l7hdr_guard.h
 	python3 test_resp_strip_api_key_interim.py
 
+# A request is gated by its own rule on a listener with more than one: the
+# lookup ahead of the gate (built), and the strips, the streamed gate, the
+# connection's copies and the guard at dispatch (from the source, ASan + UBSan).
+test_gate_route: test_gate_route.c sockproxy_routing.c sockproxy_routing.h sockproxy_internal.h sockproxy_pool.c sockproxy_qsbr.c sockproxy_fc.c sockproxy_radix_cfg.h sockproxy_radix_route.c sockproxy_radix.c sockproxy_radix_scan.c
+	$(CC) -Wall -Wextra -o $@ test_gate_route.c sockproxy_routing.c sockproxy_pool.c sockproxy_qsbr.c sockproxy_fc.c sockproxy_radix_route.c sockproxy_radix.c sockproxy_radix_scan.c log.c -I. -lpthread
+
+.PHONY: test_gaterule
+test_gaterule: test_gate_route sockproxy_http.c sockproxy_ep.c sockproxy_ai_security.c test_gate_by_rule.py sockproxy_h1_hdr.h sockproxy_l7hdr_guard.h
+	./test_gate_route
+	CC="$(CC)" python3 test_gate_by_rule.py
+
 # X-Forwarded-Proto and X-Forwarded-Host on an HTTPS request, upgrade requests
 # included: inject_forwarded_headers from the source, ASan + UBSan. A body that
 # says "Connection: Upgrade" or "Transfer-Encoding: chunked" changes nothing,

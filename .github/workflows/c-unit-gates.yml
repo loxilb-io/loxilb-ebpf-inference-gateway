@@ -203,6 +203,9 @@ jobs:
       - name: A backend's X-Api-Key removed from the final head when interim heads precede it in one read, on a service that declares api_key_auth (never past a final head or a 101; from the source, ASan + UBSan)
         run: make -C common test_stripapikey
 
+      - name: A request is gated by its own rule on a listener with more than one (the lookup ahead of the gate; the strips, the streamed gate, the connection's copies and the guard at dispatch from the source, ASan + UBSan)
+        run: make -C common test_gaterule
+
       - name: "X-Forwarded-Proto and -Host on an HTTPS request, chunked and upgrade requests included; the body changes nothing and does not change, and nothing past the read is looked at (from the source, ASan + UBSan)"
         run: make -C common test_fwdinject
 

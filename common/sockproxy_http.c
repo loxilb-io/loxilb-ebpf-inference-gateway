@@ -1303,7 +1303,7 @@ sp_resp_strip_api_key(proxy_fd_ent_t *client, uint8_t *buf, size_t buflen)
     return buflen;
   client->cresp_blk.hdr_block = 0;       /* once per read */
   node = (proxy_map_ent_t *)client->head;
-  proxy_epval_t *pool0 = sp_pool_first(node);
+  proxy_epval_t *pool0 = client->epv ? (proxy_epval_t *)client->epv : sp_pool_first(node);
   if (!pool0 || !ai_security_should_strip_api_key(pool0->apikey_auth))
     return buflen;
   for (;;) {
@@ -1417,7 +1417,7 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
   if (!pfe || !buf || pfe->odir)
     return buflen;
   node = (proxy_map_ent_t *)pfe->head;
-  proxy_epval_t *pool0 = sp_pool_first(node);
+  proxy_epval_t *pool0 = pfe->epv ? (proxy_epval_t *)pfe->epv : sp_pool_first(node);
   if (!pool0)
     return buflen;
   /* Header ownership follows api_key_auth only. ai_gw_mode is accounting and
@@ -1534,7 +1534,7 @@ sp_native_priority_strip(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen)
   if (sp_native_prio_strip_head(buf, &cur) <= 0)
     return buflen;   /* none, or the terminator is not here: as it was */
   node = (proxy_map_ent_t *)pfe->head;
-  pool0 = sp_pool_first(node);
+  pool0 = pfe->epv ? (proxy_epval_t *)pfe->epv : sp_pool_first(node);
   if (pool0) {
     char svc[64];
 
@@ -1548,6 +1548,10 @@ sp_native_priority_strip(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen)
  * request before it (sockproxy_routing.c). Declared here, in the file that
  * uses it, rather than in sockproxy_routing.h. */
 int sp_listener_routes_by_request(const proxy_map_ent_t *node);
+/* The rule a request is gated by, and whether the gate asks for it. */
+int sp_listener_gates_by_request(const proxy_map_ent_t *node);
+proxy_epval_t *sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                                  const char *hdr_model, const char *body_model);
 
 /*
  * proxy_sockmap_owned_dirs — which directions of a connection this rule's
@@ -11799,6 +11803,89 @@ sp_fc_apply_rule(proxy_epval_t *tepval, const proxy_arg_t *arg,
   }
 }
 
+/* The connection's copies of a rule's kind and limits are those of the rule
+ * its request in hand goes to. The health thread reads two of the limits. */
+static void
+sp_conn_follow_rule(proxy_fd_ent_t *pfe, const proxy_epval_t *pool)
+{
+  pfe->ai_gw_mode = pool->ai_gw_mode;
+  pfe->sse_mode = pool->sse_mode;
+  pfe->apikey_auth = pool->apikey_auth;
+  pfe->pd_rule = pool->pd_disagg_enabled ? 1 : 0;
+  pfe->backend_keepalive_sec = pool->backend_keepalive_sec;
+  __atomic_store_n(&pfe->max_stream_duration_sec, pool->max_stream_duration_sec, __ATOMIC_RELAXED);
+  __atomic_store_n(&pfe->inactive_timeout_sec, pool->inactive_timeout_sec, __ATOMIC_RELAXED);
+}
+
+/* The request is routed to a rule that enforces a credential, and its gate
+ * ran for one that does not (0 and 2 are the two values that do not). */
+static int
+sp_gate_skipped(const proxy_fd_ent_t *pfe, const proxy_epval_t *pool)
+{
+  return pool->apikey_auth != 0 && pool->apikey_auth != 2 &&
+         (pfe->apikey_auth == 0 || pfe->apikey_auth == 2);
+}
+
+/* The rule the request in hand is gated by: its own (sp_route_gate_pool). */
+static proxy_epval_t *
+sp_h1_rule_pool(const proxy_fd_ent_t *pfe)
+{
+  char host_only[256];
+
+  if (pfe->http_hvok)
+    strip_port_from_hostname(pfe->host_url, host_only, sizeof(host_only));
+  return sp_route_gate_pool((proxy_map_ent_t *)pfe->head, pfe->http_hvok ? host_only : NULL,
+                            pfe->http_path_ok ? pfe->request_path : "/", pfe->x_model_header,
+                            pfe->json_guard_active && pfe->json_scan.model[0] ?
+                            pfe->json_scan.model : pfe->prefix_key.model);
+}
+
+static int sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before);
+/* The same at a gate site, where the connection starts to follow that rule.
+ * Not while an earlier answer is owed: that answer is read by the copies of
+ * its own rule, and only what the gate runs with is noted. */
+static proxy_epval_t *
+sp_h1_gate_pool(proxy_fd_ent_t *pfe)
+{
+  proxy_epval_t *pool = sp_h1_rule_pool(pfe);
+  uint32_t before;
+
+  if (pool && sp_listener_gates_by_request((proxy_map_ent_t *)pfe->head) &&
+      !sp_answer_owed_before(pfe, &before))
+    sp_conn_follow_rule(pfe, pool);
+  else if (pool)
+    pfe->apikey_auth = pool->apikey_auth;
+  return pool;
+}
+
+/* Dispatch has fixed the request's rule (proxy_setup_ep__) and chosen no
+ * backend yet: the connection follows it. -1, the answer written, when the
+ * rule enforces a credential and the request's gate ran for one that does not. */
+int
+sp_h1_dispatch_rule(proxy_fd_ent_t *pfe, proxy_epval_t *pool)
+{
+  int owner = notify_owner_thr(proxy_struct->ns, pfe->fd);
+
+  /* Not HTTP/2's, and the owner worker's only (a path set up at accept is not). */
+  if (pfe->h2_session || owner < 0 || owner != notify_worker_id()) {
+    log_debug("[AIGateway] fd=%d keeps its rule copies at dispatch: h2 %d, owner worker %d, on worker %d",
+              pfe->fd, pfe->h2_session != NULL, owner, notify_worker_id());
+    return 0;
+  }
+  int skipped = sp_listener_gates_by_request((proxy_map_ent_t *)pfe->head) &&
+                sp_gate_skipped(pfe, pool);
+  sp_conn_follow_rule(pfe, pool);
+  if (!skipped)
+    return 0;
+  log_warn("[AIGateway] fd=%d refused 503: routed to a rule that enforces a credential "
+           "(%s), gated for one that does not", pfe->fd, pool->ephash_key);
+  proxy_record_local_deny(pfe, AI_GW_STAGE_AUTH, 503, "policy_store_unavailable");
+  sp_h1_send_admit_deny(pfe, AI_GW_STAGE_AUTH, 503, 5, 0, "policy_store_unavailable",
+                        "the credential was not checked against the request's rule");
+  pfe->lb_err_body_sent = 1;
+  return -1;
+}
+
 /* The H1 side of the AI admission gate: run ai_gw_admit on the request
  * view the caller assembled, then apply the verdict to this connection.
  * Two callers share it so one policy reaches every H1 request whatever
@@ -11813,7 +11900,7 @@ sp_fc_apply_rule(proxy_epval_t *tepval, const proxy_arg_t *arg,
  * was refused, the refusal already written and the client socket shut. */
 static int
 sp_h1_admit_apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent,
-                  ai_gw_req_ctx_t *req, const char *site)
+                  ai_gw_req_ctx_t *req, const char *site, proxy_epval_t *pool0)
 {
   char adm_svc_ident[64];
   ai_gw_admit_result_t adm;
@@ -11904,7 +11991,6 @@ sp_h1_admit_apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent,
   pfe->auth_src = adm.auth_src;
   pfe->auth_strip_authz = (adm.auth_flags & AI_GW_AUTHF_STRIP_AUTHZ) ? 1 : 0;
   pfe->auth_fwd_identity = (adm.auth_flags & AI_GW_AUTHF_FWD_IDENTITY) ? 1 : 0;
-  proxy_epval_t *pool0 = sp_pool_first(hent);
   pfe->auth_jwt_capable = pool0 &&
     (pool0->apikey_auth == 3 || pool0->apikey_auth == 4) ? 1 : 0;
   pfe->auth_netid_fwd = adm.net_forward_identity ? 1 : 0;
@@ -11986,7 +12072,8 @@ sp_resv_objective_strict_of(void *arg, const char *model)
 static void
 sp_h1_admit_req_from_headers(const proxy_fd_ent_t *pfe,
                              const proxy_map_ent_t *hent,
-                             ai_gw_req_ctx_t *req, sp_resv_route_t *route)
+                             ai_gw_req_ctx_t *req, sp_resv_route_t *route,
+                             const proxy_epval_t *pool0)
 {
   memset(req, 0, sizeof(*req));
   /* The default reservation is the routed rule's: the same host and path
@@ -11999,9 +12086,8 @@ sp_h1_admit_req_from_headers(const proxy_fd_ent_t *pfe,
   req->api_key = pfe->x_api_key_raw;
   req->bearer = pfe->bearer_raw;
   req->bearer_oversize = pfe->bearer_oversize;
-  /* The listener's first pool, read once; a rule deleted under this
+  /* The request's rule, as its gate site read it; a rule deleted under this
    * request leaves a credential required (1), never none. */
-  const proxy_epval_t *pool0 = sp_pool_first(hent);
   req->jwt_profile = pool0 ? pool0->jwt_auth_profile : "";
   req->prefix_model = pfe->prefix_key.model;
   if (pfe->json_guard_active) {
@@ -12030,9 +12116,8 @@ sp_h1_admit_req_from_headers(const proxy_fd_ent_t *pfe,
  * gate's own reading of the wire value: 0 and 2 are the two DECLARED
  * non-enforcing values, everything else enforces (fail-closed). */
 static inline int
-sp_h1_rule_enforces(const proxy_map_ent_t *hent)
+sp_h1_rule_enforces(const proxy_epval_t *pool0)
 {
-  const proxy_epval_t *pool0 = sp_pool_first(hent);
   int mode = pool0 ? pool0->apikey_auth : 1;   /* none left: fail closed */
   return mode != 0 && mode != 2;
 }
@@ -12062,11 +12147,11 @@ sp_h1_pre_dispatch_admit(int fd, proxy_fd_ent_t *pfe)
   ai_gw_req_ctx_t req;
   sp_resv_route_t route;
 
-  proxy_epval_t *pool0 = sp_pool_first(hent);
-  if (pfe->odir != 0 || !pool0 || !pool0->ai_gw_mode)
+  proxy_epval_t *pool0 = pfe->odir == 0 ? sp_h1_gate_pool(pfe) : NULL;
+  if (!pool0 || !pool0->ai_gw_mode)
     return 0;
 
-  sp_h1_admit_req_from_headers(pfe, hent, &req, &route);
+  sp_h1_admit_req_from_headers(pfe, hent, &req, &route, pool0);
   req.prefix_only = 1;
   if (pfe->json_stream_route_pending) {
     const uint8_t *route_body = NULL;
@@ -12087,7 +12172,7 @@ sp_h1_pre_dispatch_admit(int fd, proxy_fd_ent_t *pfe)
             "content_length=%zu prefix=%zu model='%s'",
             fd, pfe->http_content_length, req.body_len,
             pfe->prefix_key.model);
-  return sp_h1_admit_apply(pfe, hent, &req, "streamed");
+  return sp_h1_admit_apply(pfe, hent, &req, "streamed", pool0);
 }
 
 /* A streamed request is gated before message-complete, which is where a
@@ -12120,16 +12205,16 @@ sp_h1_stream_model_unresolvable(int fd, proxy_fd_ent_t *pfe)
 {
   proxy_map_ent_t *hent = (proxy_map_ent_t *)pfe->head;
 
-  proxy_epval_t *pool0 = sp_pool_first(hent);
-  if (pfe->odir == 0 && pool0 && pool0->ai_gw_mode && sp_h1_rule_enforces(hent)) {
+  proxy_epval_t *pool0 = pfe->odir == 0 ? sp_h1_gate_pool(pfe) : NULL;
+  if (pool0 && pool0->ai_gw_mode && sp_h1_rule_enforces(pool0)) {
     ai_gw_req_ctx_t req;
     sp_resv_route_t route;
     char msg[128];
 
-    sp_h1_admit_req_from_headers(pfe, hent, &req, &route);
+    sp_h1_admit_req_from_headers(pfe, hent, &req, &route, pool0);
     req.prefix_only = 1;          /* no body, no length: nothing is reserved */
     req.prefix_model = "";
-    if (sp_h1_admit_apply(pfe, hent, &req, "streamed") != 0)
+    if (sp_h1_admit_apply(pfe, hent, &req, "streamed", pool0) != 0)
       return;                     /* refused on the credential/rate ladder */
 
     snprintf(msg, sizeof(msg),
@@ -12520,7 +12605,7 @@ handle_on_message_complete(llhttp_t* parser)
   // (i.e., when ai_gw_mode==1, set by SSEMode or PDDisaggMode on the service rule).
   if (pfe->odir == 0 && pfe->head) {
     proxy_map_ent_t *hent = (proxy_map_ent_t *)pfe->head;
-    proxy_epval_t *pool0 = sp_pool_first(hent);
+    proxy_epval_t *pool0 = sp_h1_gate_pool(pfe);
     if (pool0 && pool0->ai_gw_mode) {
       const char *gate_body = NULL;
       size_t gate_body_len = 0;
@@ -12548,10 +12633,10 @@ handle_on_message_complete(llhttp_t* parser)
        * the same code. */
       ai_gw_req_ctx_t adm_req;
       sp_resv_route_t adm_route;
-      sp_h1_admit_req_from_headers(pfe, hent, &adm_req, &adm_route);
+      sp_h1_admit_req_from_headers(pfe, hent, &adm_req, &adm_route, pool0);
       adm_req.body = gate_body;
       adm_req.body_len = gate_body_len;
-      if (sp_h1_admit_apply(pfe, hent, &adm_req, "complete") != 0) {
+      if (sp_h1_admit_apply(pfe, hent, &adm_req, "complete", pool0) != 0) {
         /* Deny: stop the parser. A bare `return` here once left an
          * INDETERMINATE errno for llhttp_execute, and whenever the garbage
          * value happened to be 0 a rejected request went to the backend
@@ -16384,7 +16469,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
          * client's next read. An AI-gateway or MCP service still refuses the
          * request below, as it refuses any request it cannot gate. */
         if (err == HPE_PAUSED_UPGRADE && !sp_mcp_enabled(pfe)) {
-          proxy_epval_t *up_pool0 = sp_pool_first((proxy_map_ent_t *)pfe->head);
+          proxy_epval_t *up_pool0 = sp_h1_rule_pool(pfe);
           if (!up_pool0 || (!up_pool0->ai_gw_mode && !up_pool0->mcp_stateless)) {
             llhttp_resume_after_upgrade(&pfe->parser);
             err = HPE_OK;
@@ -16950,8 +17035,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                * with no HTTP response. The buffered maximum is a documented
                * contract of the service; a bare reset made it look like a
                * network fault. Non-AI listeners keep the raw reset. */
-              proxy_map_ent_t *ovf_head = (proxy_map_ent_t *)pfe->head;
-              proxy_epval_t *ovf_pool0 = sp_pool_first(ovf_head);
+              proxy_epval_t *ovf_pool0 = sp_h1_rule_pool(pfe);
               if (pfe->odir == 0 && ovf_pool0 && ovf_pool0->ai_gw_mode) {
                 sp_h1_send_framing_deny(pfe, 413, "request_body_too_large",
                                         "request body exceeds the gateway's "
