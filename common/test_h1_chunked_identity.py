@@ -34,6 +34,7 @@ typedef struct {
   int json_guard_chunked;
   char tenant_id[32], auth_user_id[32];
   proxy_map_ent_t *head;
+  void *epv;   /* the pool the request was routed to; none here: the first pool */
   llhttp_t parser;
 } proxy_fd_ent_t;
 static proxy_epval_t *sp_pool_first(proxy_map_ent_t *node) { return &node->pool; }

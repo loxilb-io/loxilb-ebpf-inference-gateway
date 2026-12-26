@@ -39,7 +39,7 @@ prefix = r'''
 #include "sockproxy_h1_hdr.h"
 typedef struct { int unused; } proxy_map_ent_t;
 typedef struct { uint8_t apikey_auth; } proxy_epval_t;
-typedef struct { struct { int hdr_block; } cresp_blk; void *head; } proxy_fd_ent_t;
+typedef struct { struct { int hdr_block; } cresp_blk; void *head, *epv; } proxy_fd_ent_t;
 static proxy_map_ent_t the_rule;
 static proxy_epval_t the_pool;
 static proxy_epval_t *sp_pool_first(proxy_map_ent_t *n) { return n == &the_rule ? &the_pool : NULL; }
