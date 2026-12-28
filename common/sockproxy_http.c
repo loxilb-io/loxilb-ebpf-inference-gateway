@@ -11941,6 +11941,10 @@ sp_h1_admit_apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent,
     char um_vip[INET6_ADDRSTRLEN] = {0};
     inet_ntop(AF_INET, &hent->key.xip, um_vip, sizeof(um_vip));
     llb_ai_record_unmetered(um_vip);
+    /* Not an earlier request's tenant, unless its answer is still owed. */
+    uint32_t before;
+    if (!sp_answer_owed_before(pfe, &before))
+      pfe->tenant_id[0] = '\0';
     return 0;
   }
 
@@ -16424,7 +16428,9 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         int hdrs_were_done = pfe->http_hdrs_done;  /* header block completed in an earlier read */
         pfe->http_pok = 0;
         pfe->http_hok = 0;
-        pfe->http_hvok = 0;
+        /* The gate runs inside the parser: the Host of a head completed in an
+         * earlier read is this request's (cleared where a request ends). */
+        pfe->http_hvok = pfe->http_hdrs_done && pfe->host_url[0] != '\0';
         pfe->http_body_complete = 0;
         pfe->is_streamable = 0;
 
