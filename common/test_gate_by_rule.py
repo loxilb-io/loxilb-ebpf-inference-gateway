@@ -19,6 +19,15 @@ request is routed to its own rule; these rows hold that the rest follows it:
   dispatch the connection follows the routed rule only on the worker that
            owns it and not on an HTTP/2 connection; a refusal by the guard
            is one record and one answer.
+  reads    the same Host whether a request arrives in one read or its body in
+           later ones: the bundled llhttp, with the read path's own flag
+           lines around it and the lines that end a request behind it.
+  tenant   a request served with no credential is counted to no tenant,
+           also behind one that was served for a tenant; not cleared while
+           that one's answer is owed. A request to a plain rule has none.
+  llmd     the class and the tenant are forwarded (fc_llmd_headers) for a
+           request whose own rule has the option on, not for one that follows
+           such a request on the connection to another rule.
   static   what the guard rests on, read from the source: a request is
            complete at one place, every gate site resolves the request's
            rule before it reads the rule's kind, and that one pool is
@@ -39,6 +48,7 @@ def body(src, start):
 
 prefix = r'''
 #define _GNU_SOURCE
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -47,11 +57,13 @@ prefix = r'''
 #define log_warn(...) ((void)0)
 #include "sockproxy_l7hdr_guard.h"
 #include "sockproxy_h1_hdr.h"
+typedef struct { struct { uint8_t llmd_headers; } cfg; } fc_state_t;
 typedef struct {
   uint8_t apikey_auth, ai_gw_mode, sse_mode, pd_disagg_enabled;
   uint32_t max_stream_duration_sec, backend_keepalive_sec, inactive_timeout_sec;
+  fc_state_t fc;
 } proxy_epval_t;
-typedef struct { proxy_epval_t *first; } proxy_map_ent_t;
+typedef struct { proxy_epval_t *first; struct { uint32_t xip; } key; } proxy_map_ent_t;
 typedef struct { const char *body; size_t body_len, declared_content_length; int prefix_only; } ai_gw_req_ctx_t;
 typedef struct { int unused; } sp_resv_route_t;
 typedef struct {
@@ -70,9 +82,20 @@ typedef struct {
   void *head, *epv;                 /* the listener; the pool the request was routed to */
   uint8_t apikey_auth, ai_gw_mode, sse_mode, pd_rule;   /* the connection's copies */
   uint32_t max_stream_duration_sec, backend_keepalive_sec, inactive_timeout_sec;
+  /* the read path's state of the request in hand (group reads) */
+  size_t parsed_off;
+  int http_hok, http_pok, http_hdrs_done, http_body_complete, http_pipelined, host_val;
+  int is_streamable, ai_gw_stream_gated, json_stream_continue_sent;
+  char last_header_name[256];
+  /* requests framed and answers completed (group tenant) */
+  _Atomic uint32_t cresp_forwarded, cresp_completed;
+  struct { uint8_t open; } creq_blk;
+  /* the capacity permit and the class of the request (group llmd) */
+  struct { fc_state_t *fc; } fc;
+  uint8_t adm_class, adm_class_set;
 } proxy_fd_ent_t;
 static proxy_epval_t first_pool, rule_pool;
-static proxy_map_ent_t listener = { &first_pool };
+static proxy_map_ent_t listener = { .first = &first_pool };
 static proxy_epval_t *sp_pool_first(const proxy_map_ent_t *n) { return n ? n->first : NULL; }
 static int proxy_svc_forwards_netid(proxy_map_ent_t *node) { (void)node; return 0; }
 int ai_security_should_strip_api_key(uint8_t policy);
@@ -313,6 +336,256 @@ int main(void)
 '''
 DISPATCH_ROWS = 6
 
+reads_rows = r'''
+#include <assert.h>
+#include <strings.h>
+#include "llhttp.h"
+static char got_host[256];
+static int got_null;
+static proxy_epval_t *sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                                         const char *hdr_model, const char *body_model)
+{
+  (void)ent; (void)path; (void)hdr_model; (void)body_model;
+  got_null = host == NULL;
+  snprintf(got_host, sizeof(got_host), "%s", host ? host : "");
+  return &rule_pool;
+}
+/* HOST */
+static int gates, hvok_at_gate;
+static proxy_fd_ent_t *entry(llhttp_t *p) { return ((llhttp_settings_t *)p->settings)->uarg; }
+static int on_begin(llhttp_t *p) { entry(p)->http_hdrs_done = 0; return 0; }
+static int on_name(llhttp_t *p, const char *at, size_t length)
+{
+  snprintf(entry(p)->last_header_name, sizeof(entry(p)->last_header_name), "%.*s", (int)length, at);
+  return 0;
+}
+static int on_value(llhttp_t *p, const char *at, size_t length)
+{
+  proxy_fd_ent_t *pfe = entry(p);
+/* HOSTVAL */
+  return 0;
+}
+static int on_headers(llhttp_t *p) { entry(p)->http_hdrs_done = 1; return 0; }
+/* The gate runs here, inside the parser. */
+static int on_complete(llhttp_t *p)
+{
+  proxy_fd_ent_t *pfe = entry(p);
+
+  pfe->http_pok = 1;
+  gates++;
+  hvok_at_gate = pfe->http_hvok;
+  (void)sp_h1_rule_pool(pfe);
+  return 0;
+}
+static proxy_fd_ent_t c;
+static llhttp_t parser;
+static llhttp_settings_t settings;
+static uint8_t buf[2048];
+static void connection(void)
+{
+  c = conn(); c.rcvbuf = buf;
+  llhttp_settings_init(&settings);
+  settings.on_message_begin = on_begin;
+  settings.on_header_field = on_name;
+  settings.on_header_value = on_value;
+  settings.on_headers_complete = on_headers;
+  settings.on_message_complete = on_complete;
+  settings.uarg = &c;
+  llhttp_init(&parser, HTTP_REQUEST, &settings);
+}
+/* One read of the client, as the parse phase takes it. */
+static void rd(const char *bytes, size_t n)
+{
+  proxy_fd_ent_t *pfe = &c;
+
+  assert(pfe->rcv_off + n <= sizeof(buf));
+  memcpy(buf + pfe->rcv_off, bytes, n);
+  pfe->rcv_off += n;
+/* RESET */
+  (void)hdrs_were_done;
+  assert(llhttp_execute(&parser, (char *)buf + pfe->parsed_off, pfe->rcv_off - pfe->parsed_off) == HPE_OK);
+  pfe->parsed_off = pfe->rcv_off;
+/* RESTORE */
+}
+static void forwarded(void)               /* the request in hand was sent to its backend */
+{
+  proxy_fd_ent_t *pfe = &c;
+/* BOUNDARY */
+}
+static void refused_kept(void)            /* the request in hand was refused, the connection kept */
+{
+  proxy_fd_ent_t *pfe = &c;
+/* KEPT */
+  llhttp_init(&parser, HTTP_REQUEST, &settings);
+}
+/* A request written in pieces of the head whole, then `parts` reads of body;
+ * parts 0: head and body in one read. want NULL: gated with no Host.
+ * ended: what ends the request. */
+static int req_ended(const char *host_line, int parts, const char *want, void (*ended)(void))
+{
+  char w[1024];
+  int n = snprintf(w, sizeof(w), "POST /v1/chat HTTP/1.1\r\n%sContent-Length: 12\r\n\r\n", host_line);
+  int ok;
+
+  gates = 0; hvok_at_gate = got_null = -1; got_host[0] = '\0';
+  memcpy(w + n, "{\"a\":\"bcde\"}", 12);
+  if (parts == 0)
+    rd(w, (size_t)n + 12);
+  else {
+    rd(w, (size_t)n);
+    for (int i = 0; i < parts; i++)
+      rd(w + n + i * (12 / parts), (size_t)(12 / parts));
+  }
+  ok = gates == 1 && (want ? got_null == 0 && hvok_at_gate == 1 && strcmp(got_host, want) == 0
+                           : got_null == 1 && hvok_at_gate == 0);
+  if (!ok)
+    printf("     gate ran %d times, by host '%s'%s\n", gates, got_host, got_null == 1 ? " (none)" : "");
+  ended();
+  return ok;
+}
+static int req(const char *host_line, int parts, const char *want) { return req_ended(host_line, parts, want, forwarded); }
+#define A "Host: app.example\r\n"
+#define B "Host: other.example\r\n"
+int main(void)
+{
+  connection();
+  row(req(A, 0, "app.example"), "reads: head and body in one read: gated by its Host");
+  connection();
+  row(req(A, 1, "app.example"), "reads: the body in a second read: gated by its Host, as in one read");
+  connection();
+  row(req(A, 3, "app.example"), "reads: the body in three more reads: gated by its Host");
+  connection();
+  row(req("Host: app.example:8080\r\n", 1, "app.example"), "reads: a Host with a port, the body in a second read: the port is cut");
+  connection();
+  row(req("", 1, NULL), "reads: no Host, the body in a second read: gated with none");
+  connection();
+  (void)req(A, 0, "app.example");
+  row(req(B, 1, "other.example"), "reads: the second request of a connection, the body in a second read: gated by its own Host");
+  row(req("", 1, NULL), "reads: the third, with no Host, the body in a second read: gated with none, not with the Host before it");
+  row(req("", 0, NULL), "reads: the fourth, with no Host, in one read: gated with none");
+  connection();
+  (void)req_ended(A, 0, "app.example", refused_kept);
+  row(req("", 1, NULL), "reads: no Host, the body in a second read, after a refusal that kept the connection: gated with none");
+  printf("group reads: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+tenant_rows = r'''
+#include <arpa/inet.h>
+enum { AI_GW_ADMIT_ALLOW, AI_GW_ADMIT_UNMETERED, AI_GW_ADMIT_DENY };
+static int queued, unmetered;
+static int sp_client_tx_queued(proxy_fd_ent_t *pfe) { (void)pfe; return queued; }
+static void llb_ai_record_unmetered(char *vip) { (void)vip; unmetered++; }
+/* OWED */
+static int apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent, int verdict)
+{
+  struct { int verdict; } adm = { verdict };
+
+/* UNMETERED */
+  return 1;
+}
+static proxy_epval_t *sp_h1_rule_pool(const proxy_fd_ent_t *pfe) { return (proxy_epval_t *)pfe->epv; }
+static int sp_listener_gates_by_request(const proxy_map_ent_t *n) { (void)n; return 1; }
+/* GATEPOOL */
+/* A request at its gate site, on the same connection. */
+static int at_gate(int rule_ai, uint32_t framed, uint32_t answered, int tx, const char *want)
+{
+  proxy_fd_ent_t c;
+
+  memset(&rule_pool, 0, sizeof(rule_pool));
+  rule_pool.ai_gw_mode = (uint8_t)rule_ai;
+  c = conn();
+  snprintf(c.tenant_id, sizeof(c.tenant_id), "tenant-1");
+  atomic_store(&c.cresp_forwarded, framed);
+  atomic_store(&c.cresp_completed, answered);
+  queued = tx;
+  return sp_h1_gate_pool(&c) == &rule_pool && strcmp(c.tenant_id, want) == 0;
+}
+/* A request with no credential to a rule that asks for none, on a connection
+ * whose earlier requests were served for a tenant. */
+static int tenant(uint32_t framed, uint32_t answered, int open, int tx, const char *want)
+{
+  proxy_fd_ent_t c = conn();
+
+  snprintf(c.tenant_id, sizeof(c.tenant_id), "tenant-1");
+  atomic_store(&c.cresp_forwarded, framed);
+  atomic_store(&c.cresp_completed, answered);
+  c.creq_blk.open = (uint8_t)open;
+  queued = tx; unmetered = 0;
+  return apply(&c, &listener, AI_GW_ADMIT_UNMETERED) == 0 && unmetered == 1 && strcmp(c.tenant_id, want) == 0;
+}
+int main(void)
+{
+  row(tenant(2, 1, 0, 0, ""), "tenant: every earlier answer is out: the request is counted to no tenant");
+  row(tenant(1, 1, 1, 0, ""), "tenant: the same for a body still arriving: counted to no tenant");
+  row(tenant(2, 0, 0, 0, "tenant-1"), "tenant: an earlier answer is owed: its tenant stays, it is charged by it");
+  row(tenant(2, 1, 0, 1, "tenant-1"), "tenant: bytes of an earlier answer are queued for the client: its tenant stays");
+  row(at_gate(0, 2, 1, 0, ""), "tenant: a request to a plain rule, every earlier answer out: it has no tenant");
+  row(at_gate(0, 2, 0, 0, "tenant-1"), "tenant: a request to a plain rule, an earlier answer owed: its tenant stays");
+  row(at_gate(0, 2, 1, 1, "tenant-1"), "tenant: a request to a plain rule, bytes of an earlier answer queued: its tenant stays");
+  row(at_gate(1, 2, 1, 0, "tenant-1"), "tenant: a request to an AI-gateway rule: left to its gate's verdict");
+  printf("group tenant: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+llmd_rows = r'''
+#include "sockproxy_obj_hint.h"
+#include "sockproxy_llmd_fwd.h"
+/* FORWARD */
+#define OBJ "x-llm-d-inference-objective: "
+#define FAIR "x-llm-d-inference-fairness-id: "
+static proxy_epval_t other_pool;
+/* A request that carries the client's own two headers. own: its permit is
+ * bound to its own rule's pool, else to another rule's; the pool it is bound to
+ * has the option as `on` says. want 1: the gateway's values, 0: as sent, -1:
+ * both removed (the relay path writes none). */
+static int sent(int own, int on, int pool, int permit, int at_gate, int want)
+{
+  static const char in[] = "POST /x HTTP/1.1\r\nHost: app.example\r\n" OBJ "client\r\n" FAIR "client\r\nContent-Length: 2\r\n\r\n{}";
+  char buf[1024];
+  size_t n = sizeof(in) - 1;
+  proxy_fd_ent_t c;
+  int obj, fair, theirs;
+
+  memset(&rule_pool, 0, sizeof(rule_pool)); memset(&other_pool, 0, sizeof(other_pool));
+  (own ? &rule_pool : &other_pool)->fc.cfg.llmd_headers = (uint8_t)on;
+  c = conn();
+  if (!pool) c.epv = NULL;
+  c.fc.fc = !permit ? NULL : own ? &rule_pool.fc : &other_pool.fc;
+  c.adm_class = 1; c.adm_class_set = 1;
+  snprintf(c.tenant_id, sizeof(c.tenant_id), "tenant-1");
+  memset(buf, 0, sizeof(buf)); memcpy(buf, in, n);
+  n = sp_llmd_forward_headers(&c, (uint8_t *)buf, n, sizeof(buf) - 1, at_gate);
+  buf[n] = '\0';
+  if (want == 0)
+    return n == sizeof(in) - 1 && !memcmp(buf, in, n);
+  obj = strstr(buf, OBJ "critical\r\n") != NULL;
+  fair = strstr(buf, FAIR "tenant-1\r\n") != NULL;
+  theirs = strstr(buf, "client\r\n") != NULL;
+  return !theirs && obj == (want == 1) && fair == (want == 1);
+}
+int main(void)
+{
+  row(sent(1, 1, 1, 1, 1, 1) && sent(1, 1, 1, 1, 0, -1), "llmd: the permit is the request's own rule's, the option on: the gateway's values at dispatch, the client's removed on the relay path");
+  row(sent(1, 0, 1, 1, 1, 0), "llmd: the permit is the request's own rule's, the option off: relayed as sent");
+  row(sent(0, 1, 1, 1, 1, 0), "llmd: the permit is still another rule's, with the option on: relayed as sent, nothing written");
+  row(sent(0, 1, 1, 1, 0, 0), "llmd: the same on the relay path: nothing removed");
+  row(sent(0, 1, 0, 1, 1, 0), "llmd: the request has no pool: relayed as sent");
+  row(sent(1, 1, 1, 0, 1, 0), "llmd: no permit was ever bound: relayed as sent");
+  printf("group llmd: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+def between(src, start, end):
+    """The source from start through the first end after it; start is there once."""
+    if src.count(start) != 1:
+        raise ValueError(start)
+    i = src.index(start)
+    return src[i:src.index(end, i) + len(end)]
+
 def static_rows():
     """Read from the source, not run. Returns the count of failed rows."""
     out = []
@@ -348,16 +621,22 @@ def static_rows():
          len(views) == 3 and all(views) and len(applies) == 3 and all(applies),
          "static: the gate site's pool is handed to the request view and to the verdict's apply at all three "
          "sites; neither looks a rule up again")
+    read = fn('int\nhandle_client_data(')
+    order = [read.find(t) for t in ('        pfe->http_hok = 0;\n', 'llhttp_execute(&pfe->parser,',
+                                    'if (json_stream_was_pending || pfe->http_hdrs_done) {')]
+    srow(0 < order[0] < order[1] < order[2] and read.count('llhttp_execute(&pfe->parser,') == 1,
+         "static: the read path clears the request's flags, runs the parser (and the gate inside it), then restores "
+         "them: the order group reads runs its lines in")
     print("group static: %d rows, %d failed" % (len(out), out.count(False)))
     return out.count(False)
 
-def build_and_run(name, src, d):
+def build_and_run(name, src, d, extra=()):
     c = Path(d) / (name + '.c')
     c.write_text(src)
     cc = os.environ.get('CC', 'cc')
     r = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                         '-Wno-unused-parameter', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
-                        '-I', str(root), '-o', str(Path(d) / name), str(c)], stderr=subprocess.PIPE, text=True)
+                        '-I', str(root), '-o', str(Path(d) / name), str(c)] + [str(root / f) for f in extra], stderr=subprocess.PIPE, text=True)
     if r.returncode != 0:
         print("group %s: DOES NOT BUILD: %s" % (name, (r.stderr.strip().splitlines() or ["?"])[0]))
         return 1
@@ -398,6 +677,30 @@ with tempfile.TemporaryDirectory() as d:
     else:
         failed += build_and_run('dispatch', prefix + dispatch_rows.replace('/* DISPATCH */', dispatch), d) != 0
     sys.stdout.flush()
+    try:
+        reads = (reads_rows.replace('/* HOST */', host)
+                 .replace('/* HOSTVAL */', between(http, '  if (!strcasecmp(pfe->last_header_name, "Host")) {\n', '\n  }\n'))
+                 .replace('/* RESET */', between(http, '        if (pfe->parsed_off == 0)\n          pfe->http_pipelined = 0;\n',
+                                                 '        pfe->is_streamable = 0;\n'))
+                 .replace('/* RESTORE */', between(http, '        if (json_stream_was_pending || pfe->http_hdrs_done) {\n', '\n        }\n'))
+                 .replace('/* BOUNDARY */', between(http, '    // Reset buffer and parser for next request (HTTP keep-alive)\n',
+                                                    '    pfe->json_stream_continue_sent = 0;\n'))
+                 .replace('/* KEPT */', between(body(http, 'static void\nsp_h1_kept_request_reset('), '  pfe->rcv_off = 0;\n',
+                                                '  pfe->json_stream_continue_sent = 0;\n')))
+    except (NameError, ValueError) as e:
+        print("group reads: DOES NOT BUILD: not in sockproxy_http.c: %s" % str(e).strip())
+        failed += 1
+    else:
+        failed += build_and_run('reads', prefix + reads, d, ('llhttp.c', 'httpapi.c', 'http.c')) != 0
+    sys.stdout.flush()
+    tenant = (tenant_rows.replace('/* OWED */', body(http, 'static int\nsp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before)\n{'))
+              .replace('/* UNMETERED */', between(http, '  if (adm.verdict == AI_GW_ADMIT_UNMETERED) {\n', '\n  }\n'))
+              .replace('/* GATEPOOL */', follow + body(http, 'static proxy_epval_t *\nsp_h1_gate_pool(')))
+    failed += build_and_run('tenant', prefix + tenant, d) != 0
+    sys.stdout.flush()
+    llmd = llmd_rows.replace('/* FORWARD */', body(http, 'static size_t\nsp_llmd_forward_headers('))
+    failed += build_and_run('llmd', prefix + llmd, d) != 0
+    sys.stdout.flush()
     failed += static_rows() != 0
-print("test_gate_by_rule: ok" if not failed else "test_gate_by_rule: FAILED (%d of 6 groups)" % failed)
+print("test_gate_by_rule: ok" if not failed else "test_gate_by_rule: FAILED (%d of 9 groups)" % failed)
 sys.exit(1 if failed else 0)

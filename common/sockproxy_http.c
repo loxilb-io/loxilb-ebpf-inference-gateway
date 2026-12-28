@@ -1496,14 +1496,17 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
  * The objective is the class the admission gate resolved (standard when it
  * resolved none); the fairness identity is the authenticated tenant, and
  * none is written for a request without one.
+ * Only for a request to the permit's own rule: a permit stays bound to the
+ * last pool that took one, and a plain rule takes none.
  */
 static size_t
 sp_llmd_forward_headers(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
                         size_t bufsize, int at_gate)
 {
+  const proxy_epval_t *pool = pfe ? pfe->epv : NULL;
   size_t cur = buflen;
 
-  if (!pfe || !buf || pfe->odir || !pfe->fc.fc || !pfe->fc.fc->cfg.llmd_headers)
+  if (!pool || !buf || pfe->odir || pfe->fc.fc != &pool->fc || !pool->fc.cfg.llmd_headers)
     return buflen;
   if (sp_llmd_rewrite_head(buf, &cur, bufsize,
                            sp_class_name(pfe->adm_class_set ? pfe->adm_class : 0),
@@ -11851,9 +11854,11 @@ sp_h1_gate_pool(proxy_fd_ent_t *pfe)
   uint32_t before;
 
   if (pool && sp_listener_gates_by_request((proxy_map_ent_t *)pfe->head) &&
-      !sp_answer_owed_before(pfe, &before))
+      !sp_answer_owed_before(pfe, &before)) {
     sp_conn_follow_rule(pfe, pool);
-  else if (pool)
+    if (!pool->ai_gw_mode)
+      pfe->tenant_id[0] = '\0';   /* no gate runs to replace an earlier one */
+  } else if (pool)
     pfe->apikey_auth = pool->apikey_auth;
   return pool;
 }
@@ -11941,6 +11946,10 @@ sp_h1_admit_apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent,
     char um_vip[INET6_ADDRSTRLEN] = {0};
     inet_ntop(AF_INET, &hent->key.xip, um_vip, sizeof(um_vip));
     llb_ai_record_unmetered(um_vip);
+    /* Not an earlier request's tenant, unless its answer is still owed. */
+    uint32_t before;
+    if (!sp_answer_owed_before(pfe, &before))
+      pfe->tenant_id[0] = '\0';
     return 0;
   }
 
@@ -16424,7 +16433,9 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         int hdrs_were_done = pfe->http_hdrs_done;  /* header block completed in an earlier read */
         pfe->http_pok = 0;
         pfe->http_hok = 0;
-        pfe->http_hvok = 0;
+        /* The gate runs inside the parser: the Host of a head completed in an
+         * earlier read is this request's (cleared where a request ends). */
+        pfe->http_hvok = pfe->http_hdrs_done && pfe->host_url[0] != '\0';
         pfe->http_body_complete = 0;
         pfe->is_streamable = 0;
 
