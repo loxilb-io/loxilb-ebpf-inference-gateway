@@ -24,7 +24,8 @@ request is routed to its own rule; these rows hold that the rest follows it:
            lines around it and the lines that end a request behind it.
   tenant   a request served with no credential is counted to no tenant,
            also behind one that was served for a tenant; not cleared while
-           that one's answer is owed. A request to a plain rule has none.
+           that one's answer is owed. A request to a plain rule has none,
+           also once the listener's last AI-gateway rule is gone.
   llmd     the class and the tenant are forwarded (fc_llmd_headers) for a
            request whose own rule has the option on, not for one that follows
            such a request on the connection to another rule.
@@ -474,8 +475,9 @@ int main(void)
 tenant_rows = r'''
 #include <arpa/inet.h>
 enum { AI_GW_ADMIT_ALLOW, AI_GW_ADMIT_UNMETERED, AI_GW_ADMIT_DENY };
-static int queued, unmetered;
-static int sp_client_tx_queued(proxy_fd_ent_t *pfe) { (void)pfe; return queued; }
+static int queued, unmetered, asked, by_request = 1;
+static const char *held = "tenant-1";
+static int sp_client_tx_queued(proxy_fd_ent_t *pfe) { (void)pfe; asked++; return queued; }
 static void llb_ai_record_unmetered(char *vip) { (void)vip; unmetered++; }
 /* OWED */
 static int apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent, int verdict)
@@ -486,9 +488,10 @@ static int apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent, int verdict)
   return 1;
 }
 static proxy_epval_t *sp_h1_rule_pool(const proxy_fd_ent_t *pfe) { return (proxy_epval_t *)pfe->epv; }
-static int sp_listener_gates_by_request(const proxy_map_ent_t *n) { (void)n; return 1; }
+static int sp_listener_gates_by_request(const proxy_map_ent_t *n) { (void)n; return by_request; }
 /* GATEPOOL */
-/* A request at its gate site, on the same connection. */
+/* A request at its gate site, on the same connection. asked: whether the
+ * connection was looked at for an answer still owed. */
 static int at_gate(int rule_ai, uint32_t framed, uint32_t answered, int tx, const char *want)
 {
   proxy_fd_ent_t c;
@@ -496,10 +499,10 @@ static int at_gate(int rule_ai, uint32_t framed, uint32_t answered, int tx, cons
   memset(&rule_pool, 0, sizeof(rule_pool));
   rule_pool.ai_gw_mode = (uint8_t)rule_ai;
   c = conn();
-  snprintf(c.tenant_id, sizeof(c.tenant_id), "tenant-1");
+  snprintf(c.tenant_id, sizeof(c.tenant_id), "%s", held);
   atomic_store(&c.cresp_forwarded, framed);
   atomic_store(&c.cresp_completed, answered);
-  queued = tx;
+  queued = tx; asked = 0;
   return sp_h1_gate_pool(&c) == &rule_pool && strcmp(c.tenant_id, want) == 0;
 }
 /* A request with no credential to a rule that asks for none, on a connection
@@ -525,6 +528,12 @@ int main(void)
   row(at_gate(0, 2, 0, 0, "tenant-1"), "tenant: a request to a plain rule, an earlier answer owed: its tenant stays");
   row(at_gate(0, 2, 1, 1, "tenant-1"), "tenant: a request to a plain rule, bytes of an earlier answer queued: its tenant stays");
   row(at_gate(1, 2, 1, 0, "tenant-1"), "tenant: a request to an AI-gateway rule: left to its gate's verdict");
+  by_request = 0;   /* one rule left, or none of the AI-gateway kind */
+  row(at_gate(0, 2, 1, 0, "") && asked > 0, "tenant: the last AI-gateway rule is gone, every earlier answer out: it has no tenant");
+  row(at_gate(0, 2, 0, 0, "tenant-1"), "tenant: the last AI-gateway rule is gone, an earlier answer owed: its tenant stays");
+  row(at_gate(1, 2, 1, 0, "tenant-1"), "tenant: the listener's only rule is an AI-gateway rule: left to its gate's verdict");
+  held = "";
+  row(at_gate(0, 2, 1, 0, "") && asked == 0, "tenant: no tenant held on such a listener: the connection is not looked at");
   printf("group tenant: %d rows, %d failed\n", rows, bad);
   return bad != 0;
 }

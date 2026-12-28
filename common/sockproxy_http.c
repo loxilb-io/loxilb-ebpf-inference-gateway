@@ -11854,12 +11854,13 @@ sp_h1_gate_pool(proxy_fd_ent_t *pfe)
   uint32_t before;
 
   if (pool && sp_listener_gates_by_request((proxy_map_ent_t *)pfe->head) &&
-      !sp_answer_owed_before(pfe, &before)) {
+      !sp_answer_owed_before(pfe, &before))
     sp_conn_follow_rule(pfe, pool);
-    if (!pool->ai_gw_mode)
-      pfe->tenant_id[0] = '\0';   /* no gate runs to replace an earlier one */
-  } else if (pool)
+  else if (pool)
     pfe->apikey_auth = pool->apikey_auth;
+  /* No gate runs to replace an earlier request's tenant. */
+  if (pool && !pool->ai_gw_mode && pfe->tenant_id[0] && !sp_answer_owed_before(pfe, &before))
+    pfe->tenant_id[0] = '\0';
   return pool;
 }
 
