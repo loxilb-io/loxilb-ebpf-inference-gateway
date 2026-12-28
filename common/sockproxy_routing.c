@@ -410,6 +410,53 @@ sp_listener_routes_by_request(const proxy_map_ent_t *node)
   return (int)ix->routes_by_request;   /* set when the index is published */
 }
 
+/* HTTP/1.1: 1 when the admission gate asks for the request's own rule: the
+ * listener has more than one rule and an AI-gateway rule among them. Read
+ * from the pools at each call: a rule update writes a pool's kind in place. */
+int
+sp_listener_gates_by_request(const proxy_map_ent_t *node)
+{
+  const sp_pool_index_t *ix = sp_pool_index(node);
+
+  for (uint32_t i = 0; ix && ix->n > 1 && i < ix->n; i++)
+    if (ix->order[i]->ai_gw_mode)
+      return 1;
+  return 0;
+}
+
+#define SP_POOL_ENFORCES(p) ((p) && (p)->apikey_auth != 0 && (p)->apikey_auth != 2)
+
+/* The rule an HTTP/1.1 request is gated by, before it is dispatched: the one
+ * dispatch will route it to (host, path, then X-Model, else the body's
+ * model). Where the two models name different rules, one that enforces a
+ * credential gates. A request that reaches no rule is gated by the
+ * listener's first rule that enforces one, else by its first rule; dispatch
+ * answers it. On every other listener: the first rule, with no lookup. */
+proxy_epval_t *
+sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                   const char *hdr_model, const char *body_model)
+{
+  const sp_pool_index_t *ix = sp_pool_index(ent);
+  const char *body = body_model ? body_model : "";
+  const char *model[2] = { hdr_model && hdr_model[0] ? hdr_model : body, body };
+  proxy_epval_t *pool[2] = { NULL, NULL };
+
+  if (!ix || !sp_listener_gates_by_request(ent))
+    return ix ? ix->first : NULL;
+  for (int i = 0; i < 2 && (i == 0 || (body[0] && strcmp(model[0], body) != 0)); i++) {
+    if (host)
+      pool[i] = find_endpoint_lpm(ent, host, path ? path : "/", model[i]);
+    else
+      sp_route_hostless(ent, model[i], &pool[i]);
+  }
+  if (SP_POOL_ENFORCES(pool[1]) && !SP_POOL_ENFORCES(pool[0]))
+    pool[0] = pool[1];
+  for (uint32_t i = 0; !pool[0] && i < ix->n; i++)
+    if (SP_POOL_ENFORCES(ix->order[i]))
+      pool[0] = ix->order[i];
+  return pool[0] ? pool[0] : ix->first;
+}
+
 /* A pool reads the body when its rule names a model (the key's third field;
  * a path that holds '|' reads as one, so such a listener goes on reading) or
  * routes, checks or balances by the body. One such pool decides for the

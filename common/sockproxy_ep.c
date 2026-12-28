@@ -999,6 +999,7 @@ sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node)
   return pool != (proxy_epval_t *)pfe->epv;
 }
 
+int sp_h1_dispatch_rule(proxy_fd_ent_t *pfe, proxy_epval_t *pool);   /* sockproxy_http.c */
 int
 proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
                  const char *host_str,
@@ -1234,6 +1235,9 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
         /* The pool is fixed from here on: every backend connection below is
          * this rule's, and carries the header only when the rule asks for it. */
         if (!tepval->ppv2) pp2len = 0;
+        /* The connection's kind and limits follow it, before any connect. */
+        if (pfe && sp_h1_dispatch_rule(pfe, tepval) != 0)
+          return -1;
 
         /* A rule installed with no endpoints (sockproxy_no_ep.h): the
          * request it takes is answered here and goes to no other rule. No

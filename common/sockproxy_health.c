@@ -1544,9 +1544,9 @@ check_draining_endpoints(void)
             pfe->stream_start_ts > 0) {
           time_t elapsed = now - pfe->stream_start_ts;
           time_t cap = (time_t)PROXY_SSE_HARD_CAP_SEC;
-          if (pfe->max_stream_duration_sec > 0 &&
-              (time_t)pfe->max_stream_duration_sec < cap) {
-            cap = (time_t)pfe->max_stream_duration_sec;
+          uint32_t rule_cap = __atomic_load_n(&pfe->max_stream_duration_sec, __ATOMIC_RELAXED);
+          if (rule_cap > 0 && (time_t)rule_cap < cap) {
+            cap = (time_t)rule_cap;
           }
 
           if (elapsed >= cap) {
@@ -1647,7 +1647,8 @@ check_draining_endpoints(void)
         proxy_fd_ent_t *pfe_next = pfe->next;
 
         /* L7 member-data deadline overrides the per-rule idle deadline when configured. */
-        uint32_t idle_to_s = (l7_data_to_s > 0) ? l7_data_to_s : pfe->inactive_timeout_sec;
+        uint32_t idle_to_s = (l7_data_to_s > 0) ? l7_data_to_s :
+            __atomic_load_n(&pfe->inactive_timeout_sec, __ATOMIC_RELAXED);
         /* Two clocks: the L7 member-data deadline runs on last_activity (armed when a
          * request is fully received, cleared when the member answers); the per-rule
          * inactiveTimeout runs on idle_since (a client leg's last byte either way, armed
