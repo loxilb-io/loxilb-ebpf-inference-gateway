@@ -1496,14 +1496,17 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
  * The objective is the class the admission gate resolved (standard when it
  * resolved none); the fairness identity is the authenticated tenant, and
  * none is written for a request without one.
+ * Only for a request to the permit's own rule: a permit stays bound to the
+ * last pool that took one, and a plain rule takes none.
  */
 static size_t
 sp_llmd_forward_headers(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
                         size_t bufsize, int at_gate)
 {
+  const proxy_epval_t *pool = pfe ? pfe->epv : NULL;
   size_t cur = buflen;
 
-  if (!pfe || !buf || pfe->odir || !pfe->fc.fc || !pfe->fc.fc->cfg.llmd_headers)
+  if (!pool || !buf || pfe->odir || pfe->fc.fc != &pool->fc || !pool->fc.cfg.llmd_headers)
     return buflen;
   if (sp_llmd_rewrite_head(buf, &cur, bufsize,
                            sp_class_name(pfe->adm_class_set ? pfe->adm_class : 0),
@@ -11851,9 +11854,11 @@ sp_h1_gate_pool(proxy_fd_ent_t *pfe)
   uint32_t before;
 
   if (pool && sp_listener_gates_by_request((proxy_map_ent_t *)pfe->head) &&
-      !sp_answer_owed_before(pfe, &before))
+      !sp_answer_owed_before(pfe, &before)) {
     sp_conn_follow_rule(pfe, pool);
-  else if (pool)
+    if (!pool->ai_gw_mode)
+      pfe->tenant_id[0] = '\0';   /* no gate runs to replace an earlier one */
+  } else if (pool)
     pfe->apikey_auth = pool->apikey_auth;
   return pool;
 }
