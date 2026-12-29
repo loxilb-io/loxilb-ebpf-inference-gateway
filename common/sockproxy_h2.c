@@ -4958,6 +4958,8 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
   sp_json_scan_init(&body_scan);
   int body_model_rc = -1;
   int json_media = sp_h2_json_media(stream->content_type);
+  /* With an L7 policy on the listener, its first rule and the connection's own limits hold. */
+  const int by_rule = !(ent && l7_policy_on(ent));
   if (json_media && stream->data_buf && stream->data_len) {
     body_model_rc = sp_json_scan_feed(&body_scan, (const char *)stream->data_buf,
                                       stream->data_len);
@@ -4965,7 +4967,7 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       body_model_rc = sp_json_scan_finish(&body_scan);
     if (!body_model_rc)
       snprintf(body_model, sizeof(body_model), "%s", body_scan.model);
-  } else if (!json_media) {
+  } else if (!json_media && by_rule) {
     /* A body sent without a JSON type names its model all the same, for the
      * gate and for the routing below, as on HTTP/1.1. */
     (void)extract_model_field((const char *)stream->data_buf, stream->data_len,
@@ -4979,8 +4981,8 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
 
   /* The rule this stream is checked, counted and stripped by: the one it will
    * be routed to, as for an HTTP/1.1 request (sp_route_gate_pool). */
-  proxy_epval_t *gate_pool = sp_route_gate_pool(ent, lookup_host, request_path,
-                                                stream->x_model_header, body_model);
+  proxy_epval_t *gate_pool = !by_rule ? ent_pool0 :
+    sp_route_gate_pool(ent, lookup_host, request_path, stream->x_model_header, body_model);
   stream->ai_gw_mode = gate_pool ? gate_pool->ai_gw_mode : 0;
 
   if (stream->content_type_count > 1 || body_model_rc == SP_JSON_DUPLICATE_MODEL ||
@@ -5316,7 +5318,7 @@ h2_have_tepval:
   /* The connection's idle timeout is the longest of the rules its streams
    * reached; 0, none, is the longest. */
   uint32_t idle = tepval->inactive_timeout_sec, held = pfe->inactive_timeout_sec;
-  if (!pfe->h2_session->idle_by_rule || (held && (!idle || idle > held)))
+  if (by_rule && (!pfe->h2_session->idle_by_rule || (held && (!idle || idle > held))))
     __atomic_store_n(&pfe->inactive_timeout_sec, idle, __ATOMIC_RELAXED);
   pfe->h2_session->idle_by_rule = 1;
 
@@ -5738,7 +5740,8 @@ h2_have_tepval:
     
     /* Loaded once: the context may be replaced while this runs. */
     void *epctx = proxy_ent_epctx(ent);
-    pfe->backend_keepalive_sec = tepval->backend_keepalive_sec;
+    if (by_rule)
+      pfe->backend_keepalive_sec = tepval->backend_keepalive_sec;
     backend_fd = proxy_setup_ep_connect(ep_ip, ep_port, ep_proto,
                                          epctx,  // SSL context for backend
                                          epctx ? &backend_ssl : NULL,  // Store SSL handle
@@ -5959,7 +5962,10 @@ h2_have_tepval:
    * forwarding the secret is never an acceptable fallback. */
   nghttp2_nv *security_headers_nv = NULL;
   int security_headers_built = 0;
-  uint8_t security_policy = gate_pool ? gate_pool->apikey_auth : 0;
+  /* The routed rule's: a listener that is not gated by request can hold rules
+   * that differ in whether they declare api_key_auth. */
+  const proxy_epval_t *strip_pool = by_rule ? tepval : gate_pool;
+  uint8_t security_policy = strip_pool ? strip_pool->apikey_auth : 0;
   int hygiene_jwt = stream->ai_admitted && stream->auth_jwt_capable;
   /* The same declaration closes the response direction: see the final
    * response in proxy_h2_backend_on_frame_recv_callback. */

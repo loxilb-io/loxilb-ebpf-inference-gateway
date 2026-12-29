@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "test_h2_fixture.h"
+#include "sockproxy_l7policy.h"
 
 /* What the gate was asked with, kept from its last call. */
 static struct { int mode; char profile[64], ident[64]; } asked;
@@ -70,6 +71,20 @@ extract_model_field(const char *body, size_t len, char *out, size_t cap)
   return 0;
 }
 
+/* An L7 policy whose route forwards to l7_pool. The flag is down from here to
+ * the end of the dispatch, as in test_h2_deny_free.c: the fixture does not
+ * model the policy's header and cookie steps. */
+static proxy_epval_t *l7_pool;
+
+static int
+l7_forward(proxy_fd_ent_t *pfe, proxy_map_ent_t *ent, proxy_epval_t **tepval_out)
+{
+  (void)pfe;
+  ent->has_l7_policy = 0;
+  *tepval_out = l7_pool;
+  return L7_DISPATCH_FORWARD;
+}
+
 static proxy_epval_t *
 pool(const char *key, int n, int ai, int mode, const char *profile)
 {
@@ -111,7 +126,7 @@ streams_seen(void)
 int
 main(void)
 {
-  proxy_epval_t *plain, *key, *key2, *jwt_a, *jwt_b, *off, *slow, *never;
+  proxy_epval_t *plain, *key, *key2, *jwt_a, *jwt_b, *off, *slow, *never, *declared;
   proxy_h2_stream_t *s;
   int32_t id;
   int before;
@@ -127,10 +142,12 @@ main(void)
   off   = pool("all.example|/o", 6, 1, 2, "");
   slow  = pool("all.example|/s", 7, 0, 0, "");
   never = pool("all.example|/n", 8, 0, 0, "");
+  declared = pool("all.example|/d", 9, 0, 2, "");      /* no AI-gateway rule; it declares that it asks for no key */
   plain->inactive_timeout_sec = 60;
   key->inactive_timeout_sec = 3;
   key2->inactive_timeout_sec = key->inactive_timeout_sec;
   jwt_a->inactive_timeout_sec = jwt_b->inactive_timeout_sec = off->inactive_timeout_sec = 3;
+  declared->inactive_timeout_sec = 3;
   slow->inactive_timeout_sec = 600;
   never->inactive_timeout_sec = 0;
   key->backend_keepalive_sec = 15;
@@ -188,11 +205,20 @@ main(void)
   GUARD(jwt_a, jwt_b, 1, "gated by one profile, routed to a rule of another: refused");
   GUARD(key, key2, 0, "gated for a rule that asks for the same: served");
   GUARD(key, plain, 0, "gated by a key, routed to a plain rule: served");
-  /* Only a rule replaced between the two lookups gives this one: neither rule
-   * asks for a credential, and the header rules are the gate's rule's. */
   GUARD(plain, off, 0, "gated for a plain rule, routed to one that declares no key: served");
+
+  /* A listener with no AI-gateway rule is gated by its first rule, and its
+   * rules can differ in whether they declare a credential at all: X-Api-Key
+   * is the gateway's on the rule that does, whichever is first. */
+  id = stream(plain, declared, NULL, NULL);
   s = h2fx_stream(id);
-  CHECK(s && s->resp_strip_api_key == 0, "guard: and X-Api-Key stays as for the plain rule (%d)",
+  CHECK(s && s->resp_strip_api_key == 1,
+        "strip: X-Api-Key is the gateway's on a rule that declares no key, behind a first rule that declares nothing (%d)",
+        s ? s->resp_strip_api_key : -1);
+  id = stream(declared, plain, NULL, NULL);
+  s = h2fx_stream(id);
+  CHECK(s && s->resp_strip_api_key == 0,
+        "strip: and the backend's on a rule that declares nothing, behind a first rule that declares no key (%d)",
         s ? s->resp_strip_api_key : -1);
 
   /* The deny record of a refusal outside the gate: the stream's rule's kind,
@@ -217,6 +243,25 @@ main(void)
   CHECK(h2fx_pfe->inactive_timeout_sec == 0, "limits: one to a rule with none ends it (%u)", h2fx_pfe->inactive_timeout_sec);
   (void)stream(key, key, NULL, NULL);
   CHECK(h2fx_pfe->inactive_timeout_sec == 0, "limits: for the connection's life (%u)", h2fx_pfe->inactive_timeout_sec);
+
+  /* With an L7 policy on the listener a stream is checked and stripped by the
+   * first rule (plain), whatever rule its host and path name, and the connection
+   * keeps its own limits. */
+  h2fx_ent.has_l7_policy = 1;
+  h2fx_l7 = l7_forward;
+  l7_pool = pool("all.example|/l", 10, 1, 3, "prof-l");
+  l7_pool->inactive_timeout_sec = 0;
+  l7_pool->backend_keepalive_sec = 15;
+  h2fx_pfe->inactive_timeout_sec = 60;
+  h2fx_pfe->backend_keepalive_sec = 7;
+  id = stream(l7_pool, NULL, "text/plain", "{\"model\":\"m1\"}");
+  s = h2fx_stream(id);
+  CHECK(asked.mode == 0 && !asked.profile[0] && s && s->resp_strip_api_key == 0,
+        "l7: mode, profile and strip are the first rule's (mode %d, '%s', strip %d)", asked.mode, asked.profile,
+        s ? s->resp_strip_api_key : -1);
+  CHECK(h2fx_pfe->inactive_timeout_sec == 60 && h2fx_pfe->backend_keepalive_sec == 7,
+        "l7: the connection's idle timeout and keep-alive stay (%u, %u)", h2fx_pfe->inactive_timeout_sec,
+        h2fx_pfe->backend_keepalive_sec);
 
   h2fx_fini();
   return h2fx_result();

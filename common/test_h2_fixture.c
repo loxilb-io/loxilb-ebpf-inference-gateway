@@ -278,7 +278,7 @@ h2fx_submit(const char *model, const uint8_t *body, size_t len)
 
 /* ---- pools ---- */
 
-static proxy_epval_t *fx_pools[8];
+static proxy_epval_t *fx_pools[12];
 static int fx_n_pools;
 
 static void
