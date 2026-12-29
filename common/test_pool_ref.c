@@ -724,6 +724,37 @@ test_index_counts_model_ai(void)
   CHECK(live() == base, "model or AI: all freed");
 }
 
+/* "Gates by request" is the published index's too: more than one rule and an
+ * AI-gateway rule among them. A rule changes its kind by a delete and a new
+ * rule, so by two publishes. */
+static void
+test_index_gates_by_request(void)
+{
+  proxy_map_ent_t ent = { 0 };
+  uint64_t base = live();
+  proxy_epval_t *plain = new_pool("h.example|/p");
+  proxy_epval_t *ai = new_pool("h.example|/v1");
+  proxy_epval_t *again = new_pool("h.example|/v1");
+  int rc;
+
+  ai->ai_gw_mode = 1;
+  assert(sp_pool_link(&ent, ai) == 0);
+  CHECK(sp_pool_index(&ent)->gates_by_request == 0, "gates: one AI-gateway rule: no");
+  assert(sp_pool_link(&ent, plain) == 0);
+  CHECK(sp_pool_index(&ent)->gates_by_request == 1, "gates: a plain rule beside it: yes");
+  fail_alloc = 1;
+  rc = sp_pool_unlink(&ent, ai);
+  fail_alloc = 0;
+  CHECK(rc == -1 && sp_pool_index(&ent)->n == 2 && sp_pool_index(&ent)->gates_by_request == 1,
+        "gates: a delete whose index cannot be built keeps the published index's answer");
+  assert(sp_pool_link(&ent, again) == 0);
+  CHECK(sp_pool_index(&ent)->n == 2 && sp_pool_index(&ent)->gates_by_request == 0,
+        "gates: the rule made again as a plain one: no");
+  assert(sp_pool_unlink(&ent, again) == 0 && sp_pool_unlink(&ent, plain) == 0);
+  drain();
+  CHECK(live() == base && sp_pool_index(&ent) == NULL, "gates: all freed");
+}
+
 int
 main(void)
 {
@@ -743,6 +774,7 @@ main(void)
   test_index_not_built();
   test_index_routes_by_request();
   test_index_counts_model_ai();
+  test_index_gates_by_request();
 
   /* From here the reclaimer runs the deferred work. */
   assert(sp_qsbr_start() == 0);

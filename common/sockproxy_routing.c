@@ -410,18 +410,15 @@ sp_listener_routes_by_request(const proxy_map_ent_t *node)
   return (int)ix->routes_by_request;   /* set when the index is published */
 }
 
-/* HTTP/1.1: 1 when the admission gate asks for the request's own rule: the
- * listener has more than one rule and an AI-gateway rule among them. Read
- * from the pools at each call: a rule update writes a pool's kind in place. */
+/* 1 when the admission gate asks for the request's own rule: the listener
+ * has more than one rule and an AI-gateway rule among them. A pool's kind is
+ * fixed before it is linked, so the answer is the published index's. */
 int
 sp_listener_gates_by_request(const proxy_map_ent_t *node)
 {
   const sp_pool_index_t *ix = sp_pool_index(node);
 
-  for (uint32_t i = 0; ix && ix->n > 1 && i < ix->n; i++)
-    if (ix->order[i]->ai_gw_mode)
-      return 1;
-  return 0;
+  return ix && ix->gates_by_request;
 }
 
 #define SP_POOL_ENFORCES(p) ((p) && (p)->apikey_auth != 0 && (p)->apikey_auth != 2)
