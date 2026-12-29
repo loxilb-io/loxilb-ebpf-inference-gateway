@@ -105,6 +105,11 @@ void h2fx_pool_unlink(proxy_epval_t *p);
 /* The product's decisions, set by the test. */
 extern proxy_epval_t *h2fx_lpm;   /* find_endpoint_lpm's answer */
 extern int h2fx_lpm_calls;
+/* sp_route_gate_pool's answer (NULL: the listener's first pool), and the
+ * host, path and body model it was last asked with. */
+extern proxy_epval_t *h2fx_gate;
+extern int h2fx_gate_calls;
+extern char h2fx_gate_host[256], h2fx_gate_path[256], h2fx_gate_body_model[128];
 extern void (*h2fx_admit)(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res);
 extern int h2fx_admit_calls;      /* NULL hook: unmetered */
 extern int (*h2fx_l7)(proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,

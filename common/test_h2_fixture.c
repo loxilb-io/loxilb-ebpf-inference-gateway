@@ -61,6 +61,9 @@ h2fx_body(int32_t id)
 
 proxy_epval_t *h2fx_lpm;
 int h2fx_lpm_calls;
+proxy_epval_t *h2fx_gate;
+int h2fx_gate_calls;
+char h2fx_gate_host[256], h2fx_gate_path[256], h2fx_gate_body_model[128];
 void (*h2fx_admit)(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res);
 int h2fx_admit_calls;
 int (*h2fx_l7)(proxy_fd_ent_t *pfe, proxy_map_ent_t *ent, proxy_epval_t **tepval_out);
@@ -515,7 +518,7 @@ int proxy_notify_add_fd_pinned(int fd, int type, void *priv, int pin_fd)
 { (void)fd; (void)type; (void)priv; (void)pin_fd; return 0; }
 int proxy_leg_tls_stale(const proxy_map_ent_t *ent, const proxy_fd_ent_t *bpfe)
 { (void)ent; (void)bpfe; return 0; }
-int ai_security_should_strip_api_key(uint8_t policy)
+__attribute__((weak)) int ai_security_should_strip_api_key(uint8_t policy)
 { (void)policy; return 0; }
 
 /* ---- the gateway's decisions: the test's hooks ---- */
@@ -548,6 +551,20 @@ find_endpoint_lpm(proxy_map_ent_t *ent, const char *host, const char *path,
   (void)ent; (void)host; (void)path; (void)model;
   h2fx_lpm_calls++;
   return h2fx_lpm;
+}
+
+proxy_epval_t *sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                                  const char *hdr_model, const char *body_model);
+proxy_epval_t *
+sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                   const char *hdr_model, const char *body_model)
+{
+  (void)hdr_model;
+  h2fx_gate_calls++;
+  snprintf(h2fx_gate_host, sizeof(h2fx_gate_host), "%s", host ? host : "(null)");
+  snprintf(h2fx_gate_path, sizeof(h2fx_gate_path), "%s", path ? path : "(null)");
+  snprintf(h2fx_gate_body_model, sizeof(h2fx_gate_body_model), "%s", body_model ? body_model : "");
+  return h2fx_gate ? h2fx_gate : sp_pool_first(ent);
 }
 
 int

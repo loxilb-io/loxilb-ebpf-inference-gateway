@@ -127,6 +127,8 @@ typedef struct proxy_h2_stream {
   // stream gate. Stream-scoped twins of the pfe fields the H1 parser uses:
   // the reservation made at admission must be settled (or released) for
   // THIS stream no matter what the multiplexed neighbours do.
+  uint8_t  ai_gw_mode;               // the kind of the rule the stream is gated by (until the gate: the
+                                     // connection's)
   uint8_t  ai_admitted;              // 1 = gate ALLOWed (identity fields below valid)
   uint8_t  ai_unmetered;             // 1 = keyless on an AI-gateway rule: no identity, but
                                      // the response still settles into the per-VIP shared
@@ -370,6 +372,7 @@ typedef struct proxy_h2_session {
   // proxy_h2_send_l7_synthetic() knows which stream to answer a REJECT/REDIRECT on
   // (l7_send_reject/redirect carry only `pfe`, not the stream). 0 = none active.
   int32_t l7_active_stream_id;
+  uint8_t idle_by_rule;              // a stream has set the connection's idle timeout
 
   // Backend session management (HTTP/2 transit mode)
   backend_h2_session_t *backend_sessions; // Hash table: ep_idx → backend_h2_session_t
