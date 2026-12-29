@@ -49,8 +49,10 @@ typedef struct {
      * the QoS ladder's user dimension reads ONE place regardless of arm. */
     char user_id[128];
     /* Upstream-hygiene switches resolved by the deciding arm (bits from
-     * AI_GW_AUTHF_*). Only the JWT arm sets them; the API-key arm's strip
-     * policy stays keyed on the rule's apikey_auth declaration as before. */
+     * AI_GW_AUTHF_*). Only the JWT validator sets them. On the API-key arm
+     * the admission gate itself adds STRIP_AUTHZ when the key was the Bearer
+     * value; the X-Api-Key strip stays keyed on the rule's apikey_auth
+     * declaration. */
     int  auth_flags;
 } ai_gw_decision_t;
 
@@ -84,10 +86,12 @@ typedef struct {
 #define AI_GW_BEARERF_OVERSIZE   0x1  /* capture exceeded the 4 KB cap; token dropped */
 
 /*
- * llb_ai_validate_key – validate the X-API-Key HTTP header.
+ * llb_ai_validate_key – validate an API key.
  *
  * Parameters:
- *   raw_key    value from the X-API-Key header (NUL-terminated C string)
+ *   raw_key    the X-Api-Key value or, when none was sent, the Bearer value
+ *              of Authorization, scheme tag stripped ("" when neither;
+ *              NUL-terminated C string)
  *   model_name model name parsed from the request body; pass "" if absent
  *   result     output structure filled on both allow and deny paths
  *

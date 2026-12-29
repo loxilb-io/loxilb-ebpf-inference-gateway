@@ -1447,13 +1447,13 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
    * so a client-supplied copy is a spoof whether or not this request's
    * profile forwards identity — stripped ALWAYS on JWT-capable rules.
    *
-   * Authorization is stripped only when the JWT arm decided this request
-   * and the profile did not opt into passthrough (the gate stamped
-   * auth_strip_authz from the profile's switches): the gateway consumed
-   * that credential, and replaying an access token to a backend hands
-   * every backend operator a bearer credential they never needed. On the
-   * API-key arm (including mode 4 with a key present) Authorization rides
-   * through untouched, exactly as it does today on mode 1 services.
+   * Authorization is stripped, on any mode, only when its value decided
+   * this request (the gate stamped auth_strip_authz): as the API key of a
+   * request without X-Api-Key, or as a JWT whose profile did not opt into
+   * passthrough. The gateway consumed that credential, and replaying it to
+   * a backend hands every backend operator a bearer credential they never
+   * needed. When X-Api-Key decided (mode 1, or mode 4 with a key present)
+   * Authorization rides through untouched.
    *
    * Injection (forward_identity) mirrors the inject_forwarded_headers
    * chunked guard: a strip only shifts body bytes earlier, an insertion
@@ -1462,11 +1462,9 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
     if (!l7h1_strip_header(buf, &cur, "X-Auth-Tenant") ||
         !l7h1_strip_header(buf, &cur, "X-Auth-User"))
       return buflen;
-    if (pfe->auth_strip_authz) {
-      if (!l7h1_strip_header(buf, &cur, "Authorization"))
-        return buflen;
-    }
   }
+  if (pfe->auth_strip_authz && !l7h1_strip_header(buf, &cur, "Authorization"))
+    return buflen;
   /* One injection, whichever arm asked for it: the JWT profile of the
    * deciding token, or the binding that matched this request's source on a
    * service that forwards identity. The values are the gate's. */
@@ -12093,6 +12091,7 @@ sp_h1_admit_req_from_headers(const proxy_fd_ent_t *pfe,
   route->path = pfe->http_path_ok ? pfe->request_path : "/";
   req->default_tokens_of = sp_resv_default_tokens_of;
   req->default_tokens_arg = route;
+  _Static_assert(sizeof(pfe->x_api_key_raw) == AI_GW_API_KEY_CAP, "key capture size");
   req->api_key = pfe->x_api_key_raw;
   req->bearer = pfe->bearer_raw;
   req->bearer_oversize = pfe->bearer_oversize;

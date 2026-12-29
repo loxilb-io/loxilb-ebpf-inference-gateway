@@ -1759,7 +1759,7 @@ struct proxy_fd_ent {
   uint8_t  auth_src;                  // AI_GW_AUTH_SRC_*: what decided tenant_id. Per request, with the
                                       // identity above
   // Upstream hygiene, stamped by the admission gate per request:
-  uint8_t  auth_strip_authz;          // 1 = strip Authorization before dispatch (JWT arm decided, no passthrough)
+  uint8_t  auth_strip_authz;          // 1 = strip Authorization before dispatch (it carried the credential that decided, no passthrough)
   uint8_t  auth_fwd_identity;         // 1 = inject X-Auth-Tenant/X-Auth-User upstream (verified values)
   uint8_t  auth_jwt_capable;          // 1 = rule mode consults the JWT arm (3/4): always strip client X-Auth-*
   uint8_t  auth_netid_fwd;            // 1 = the binding that matched this request's source forwards identity:

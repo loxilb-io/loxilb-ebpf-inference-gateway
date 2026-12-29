@@ -39,7 +39,7 @@ typedef struct {
 } proxy_fd_ent_t;
 static proxy_epval_t *sp_pool_first(proxy_map_ent_t *node) { return &node->pool; }
 static int proxy_svc_forwards_netid(proxy_map_ent_t *node) { (void)node; return 0; }
-static int ai_security_should_strip_api_key(uint8_t policy) { return policy == 3; }
+static int ai_security_should_strip_api_key(uint8_t policy) { return policy != 0; }
 /* PRODUCTION */
 static int capture_framing(llhttp_t *parser) {
   proxy_fd_ent_t *pfe = parser->data;
@@ -112,6 +112,28 @@ static void run(const char *name, const char *te, size_t pad,
   assert(hlen < old_header_len + 128);
   printf("PASS: %s (%s)\n", name, partial ? "streaming prefix" : "complete buffered message"); fflush(stdout); passed++;
 }
+/* What the gate's mark does by itself, on every declared mode: Authorization
+ * goes when the gate consumed it and stays when it did not. X-Auth-Tenant is
+ * the client's own unless the rule is JWT-capable. */
+static void run_consumed(int mode, int jwt_capable, int strip_authz) {
+  static const char in[] = "POST /x HTTP/1.1\r\nHost: test\r\n"
+      "authorization: Bearer sent-value\r\nX-Api-Key: sent-key\r\n"
+      "X-Auth-Tenant: client\r\nContent-Length: 2\r\n\r\n{}";
+  proxy_map_ent_t node = { .pool = { .apikey_auth = (uint8_t)mode } };
+  proxy_fd_ent_t pfe = { .auth_jwt_capable = jwt_capable,
+                         .auth_strip_authz = strip_authz, .head = &node };
+  uint8_t buf[512];
+  size_t len = sizeof(in) - 1;
+  memcpy(buf, in, len);
+  len = ai_strip_upstream_api_key(&pfe, buf, len, sizeof(buf), 1);
+  assert((memmem(buf, len, "sent-value", 10) == NULL) == (strip_authz != 0));
+  assert((memmem(buf, len, "sent-key", 8) == NULL) == (mode != 0));
+  assert((memmem(buf, len, "X-Auth-Tenant", 13) == NULL) == (jwt_capable != 0));
+  assert(len > 6 && memcmp(buf + len - 6, "\r\n\r\n{}", 6) == 0);
+  printf("PASS: mode %d, Authorization %s\n", mode,
+         strip_authz ? "consumed by the gate: removed" : "not consumed: passed on");
+  fflush(stdout); passed++;
+}
 int main(void) {
   for (int partial = 0; partial < 2; partial++) {
   run("canonical chunked", "Transfer-Encoding: chunked", 0, "", 1, 1, 0, partial);
@@ -124,8 +146,16 @@ int main(void) {
       "X-Note: Transfer-Encoding: chunked\r\n", 0, 1, 0, partial);
   run("relay read never injects", NULL, 0, "", 0, 0, 0, partial);
   }
-  assert(passed == 16);
-  puts("ALL PASS (16/16 H1 framing and identity paths)");
+  run_consumed(0, 0, 0);
+  run_consumed(1, 0, 0);
+  run_consumed(2, 0, 0);
+  run_consumed(3, 1, 0);
+  run_consumed(3, 1, 1);
+  run_consumed(4, 1, 0);
+  run_consumed(4, 1, 1);
+  run_consumed(1, 0, 1);   /* api_key_auth required, the key was the Bearer value */
+  assert(passed == 24);
+  puts("ALL PASS (24/24 H1 framing, identity and consumed-credential paths)");
 }
 '''.replace("/* PRODUCTION */", production).replace("/* PRODUCTION_FRAMING_SNAPSHOT */", snapshot)
 with tempfile.TemporaryDirectory(prefix="h1-chunked-identity-") as directory:

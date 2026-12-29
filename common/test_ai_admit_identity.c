@@ -66,6 +66,7 @@ extract_max_tokens(const char *body, size_t len)
 
 static int validate_key_calls;
 static int validate_bearer_calls;
+static char validate_key_seen[512];
 /* Forced outcome of the API-key arm: 0 = validate, otherwise the decision
  * the arm refuses with (2 = model refused for a known tenant). */
 static int validate_key_decision;
@@ -126,6 +127,7 @@ llb_ai_validate_key(char *raw_key, char *model, ai_gw_decision_t *result)
 {
   validate_key_calls++;
   (void)model;
+  snprintf(validate_key_seen, sizeof(validate_key_seen), "%s", raw_key);
   /* The real validator refuses a missing key with the 401 shape. */
   if (raw_key[0] == '\0') {
     result->decision = 1;
@@ -1419,6 +1421,139 @@ test_net_row5_strict_binding_holds_the_credential(void)
   assert(strcmp(deny_stub.net_identity, "line-1") == 0);
 }
 
+/* The API-key arm takes the key from Authorization: Bearer when no
+ * X-Api-Key was sent, which is how an OpenAI-compatible client sends it. */
+static void
+test_apikey_arm_reads_a_bearer_key_when_no_x_api_key(void)
+{
+  ai_gw_req_ctx_t req = {
+    .api_key = "",
+    .bearer = "Bearer sk-abc",
+    .body = body,
+    .body_len = sizeof(body) - 1,
+    .auth_mode = 1,
+    .svc_ident = "10.0.0.1:2040",
+  };
+  ai_gw_admit_result_t res;
+  /* 9 is no declared mode: it enforces the API-key arm, fail-closed. */
+  static const int key_modes[] = { 1, 9 };
+
+  for (size_t i = 0; i < sizeof(key_modes) / sizeof(key_modes[0]); i++) {
+    req.auth_mode = key_modes[i];
+    reset_stubs();
+    validate_key_seen[0] = '\0';
+    assert(ai_gw_admit(&req, &res) == 0);
+    assert(res.verdict == AI_GW_ADMIT_ALLOW);
+    assert(validate_key_calls == 1 && validate_bearer_calls == 0);
+    assert(strcmp(validate_key_seen, "sk-abc") == 0);
+    /* A key decided, whichever header carried it. */
+    assert(res.auth_src == AI_GW_AUTH_SRC_CREDENTIAL);
+    assert(strcmp(res.key_id, "key-1") == 0);
+    /* The gateway consumed the value: it is not sent on. */
+    assert(res.auth_flags & AI_GW_AUTHF_STRIP_AUTHZ);
+    assert(!(res.auth_flags & AI_GW_AUTHF_FWD_IDENTITY));
+  }
+  req.auth_mode = 1;
+
+  /* The scheme in any case, more than one SP before the value. */
+  req.bearer = "bearer   sk-abc";
+  reset_stubs();
+  validate_key_seen[0] = '\0';
+  assert(ai_gw_admit(&req, &res) == 0);
+  assert(strcmp(validate_key_seen, "sk-abc") == 0);
+
+  /* A present X-Api-Key decides alone; Authorization is then the
+   * backend's own and goes on unchanged. */
+  req.api_key = "sk-header";
+  req.bearer = "Bearer sk-abc";
+  reset_stubs();
+  validate_key_seen[0] = '\0';
+  assert(ai_gw_admit(&req, &res) == 0);
+  assert(validate_key_calls == 1);
+  assert(strcmp(validate_key_seen, "sk-header") == 0);
+  assert(!(res.auth_flags & AI_GW_AUTHF_STRIP_AUTHZ));
+
+  /* Its refusal is final: the Bearer value is not tried after it. */
+  reset_stubs();
+  validate_key_seen[0] = '\0';
+  validate_key_decision = 1;
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 401);
+  assert(validate_key_calls == 1 && validate_bearer_calls == 0);
+  assert(strcmp(validate_key_seen, "sk-header") == 0);
+
+  /* A refused Bearer key is refused as a key. */
+  req.api_key = "";
+  reset_stubs();
+  validate_key_decision = 1;
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 401);
+  assert(deny_stub.calls == 1 && deny_stub.auth_src == AI_GW_AUTH_SRC_CREDENTIAL);
+  reset_stubs();
+  validate_key_decision = 2;
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 403);
+  assert(strcmp(res.error_code, "model_not_allowed") == 0);
+  assert(strcmp(res.key_id, "key-1") == 0);
+  /* A store that cannot answer is a 503 on this form too. */
+  reset_stubs();
+  validate_key_decision = 4;
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 503);
+  assert(strcmp(res.error_code, "policy_store_unavailable") == 0);
+
+  /* What is not a key: another scheme, a value at the capture size of
+   * X-Api-Key or over it, a value dropped for its size. The validator is
+   * handed no key and answers as for a missing one. */
+  static char at_cap[7 + AI_GW_API_KEY_CAP + 1];
+  static char under_cap[7 + AI_GW_API_KEY_CAP];
+  memcpy(at_cap, "Bearer ", 7);
+  memset(at_cap + 7, 'k', AI_GW_API_KEY_CAP);
+  memcpy(under_cap, "Bearer ", 7);
+  memset(under_cap + 7, 'k', AI_GW_API_KEY_CAP - 1);
+
+  req.bearer = "Basic dXNlcjpwdw==";
+  reset_stubs();
+  strcpy(validate_key_seen, "unset");
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 401 && strcmp(res.error_code, "invalid_api_key") == 0);
+  assert(validate_key_seen[0] == '\0');
+
+  req.bearer = at_cap;
+  reset_stubs();
+  strcpy(validate_key_seen, "unset");
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 401 && validate_key_seen[0] == '\0');
+
+  req.bearer = under_cap;
+  reset_stubs();
+  assert(ai_gw_admit(&req, &res) == 0);
+  assert(strlen(validate_key_seen) == AI_GW_API_KEY_CAP - 1);
+
+  req.bearer = "";
+  req.bearer_oversize = 1;
+  reset_stubs();
+  strcpy(validate_key_seen, "unset");
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 401 && validate_key_seen[0] == '\0');
+  req.bearer_oversize = 0;
+
+  /* The JWT modes are as they were: with no X-Api-Key the Bearer arm
+   * decides, and a key sent that way is a token that does not verify. */
+  static const int jwt_modes[] = { 3, 4 };
+  req.bearer = "Bearer tok";
+  req.jwt_profile = "p1";
+  for (size_t i = 0; i < sizeof(jwt_modes) / sizeof(jwt_modes[0]); i++) {
+    req.auth_mode = jwt_modes[i];
+    reset_stubs();
+    assert(ai_gw_admit(&req, &res) == 0);
+    assert(validate_bearer_calls == 1 && validate_key_calls == 0);
+    assert(res.auth_src == AI_GW_AUTH_SRC_BEARER);
+  }
+
+  puts("PASS: the API-key arm reads a Bearer key only when no X-Api-Key was sent, marks it consumed, and leaves the JWT modes alone");
+}
+
 /* Row 6: an enforcing service, no credential, and a binding that stands in
  * for one: admitted as the binding's tenant, on every enforcing mode. */
 static void
@@ -1558,10 +1693,24 @@ test_net_presented_credential_never_falls_back(void)
   assert(strcmp(res.tenant_id, "tenant-1") == 0);
   assert(res.auth_src == AI_GW_AUTH_SRC_CREDENTIAL);
 
-  /* A bearer token on an API-key service is a presented credential too:
-   * the key arm answers its missing key. */
+  /* A Bearer value on an API-key service is a presented credential too:
+   * the key arm is handed it as the key, and a refused one does not fall
+   * back to the binding. */
   req.api_key = "";
   req.bearer = "Bearer tok";
+  reset_stubs();
+  nid_bind("line-1-tenant", 0, 1);
+  validate_key_decision = 1;
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.http_status == 401 && nid_stub.calls == 0);
+  assert(validate_key_calls == 1 && strcmp(validate_key_seen, "tok") == 0);
+
+  /* One that is no key (another scheme is no credential at all, row 6;
+   * a value over the key size is presented and refused). */
+  static char long_bearer[7 + AI_GW_API_KEY_CAP + 1];
+  memcpy(long_bearer, "Bearer ", 7);
+  memset(long_bearer + 7, 'k', AI_GW_API_KEY_CAP);
+  req.bearer = long_bearer;
   reset_stubs();
   nid_bind("line-1-tenant", 0, 1);
   assert(ai_gw_admit(&req, &res) == -1);
@@ -2778,6 +2927,7 @@ main(void)
   test_jwt_arm_forwards_user_and_service();
   test_bearer_is_named_as_the_source();
   test_apikey_arm_forwards_key_and_service();
+  test_apikey_arm_reads_a_bearer_key_when_no_x_api_key();
   test_keyless_probes_shared_bucket_only_with_ident();
   test_prefix_only_sizes_reservation_from_declared_length();
   test_default_reservation_off_claims_the_prompt_alone();

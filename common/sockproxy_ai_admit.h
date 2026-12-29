@@ -101,6 +101,11 @@ typedef enum {
   AI_GW_STAGE_SECURITY,        /* a content-security scanner blocked the request (403) */
 } ai_gw_admit_stage_t;
 
+/* The size an X-Api-Key value is captured at (x_api_key_raw, both
+ * transports): a key is at most one byte shorter. A key sent as a Bearer
+ * value is held to the same size. */
+#define AI_GW_API_KEY_CAP 256
+
 /* How the tenant was decided. BEARER is set once a bearer token has
  * validated, so a refusal made after that names it too; a token that did
  * not validate decided nothing and leaves CREDENTIAL. */
