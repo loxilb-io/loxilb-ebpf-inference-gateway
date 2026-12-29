@@ -140,7 +140,8 @@ typedef struct proxy_struct {
 
   /* certId registry LAYERED OVER global_cert_map.
    * Keyed by the opaque certId management handle; each entry tracks the managed
-   * dir and the SAN/CN-derived hostnames it registered into global_cert_map.
+   * dir and the names it holds in global_cert_map (given with it, or read from
+   * its leaf's SAN/CN). A name there is held by one owner at a time.
    * Guarded by the SAME global_cert_lock (the registry and the SNI store form one
    * lock domain — register/rotate/delete touch both maps under this single lock,
    * keeping lock priority 8 and avoiding any new lock-ordering edge). */
