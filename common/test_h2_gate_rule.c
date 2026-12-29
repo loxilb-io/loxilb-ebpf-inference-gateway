@@ -170,6 +170,10 @@ main(void)
   CHECK(unmetered == 0, "count: one to the plain rule is not (%d)", unmetered);
   verdict = AI_GW_ADMIT_ALLOW;
 
+  /* The model of a body sent with no JSON type is the gate's too. */
+  (void)stream(plain, plain, "text/plain", "{\"model\":\"m1\"}");
+  CHECK(!strcmp(h2fx_gate_body_model, "m1"), "gate: a body's model is read whatever its type ('%s')", h2fx_gate_body_model);
+
   /* A stream the gate checked for another rule than it is routed to. */
 #define GUARD(gate, route, refused, what) do {                                                        \
     before = streams_seen();                                                                          \

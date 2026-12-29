@@ -4965,6 +4965,11 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       body_model_rc = sp_json_scan_finish(&body_scan);
     if (!body_model_rc)
       snprintf(body_model, sizeof(body_model), "%s", body_scan.model);
+  } else if (!json_media) {
+    /* A body sent without a JSON type names its model all the same, for the
+     * gate and for the routing below, as on HTTP/1.1. */
+    (void)extract_model_field((const char *)stream->data_buf, stream->data_len,
+                              body_model, sizeof(body_model));
   }
 
   // Host (:authority without its port) and path of the pool lookups below.
