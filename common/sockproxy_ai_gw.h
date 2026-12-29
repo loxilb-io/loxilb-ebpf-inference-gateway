@@ -89,9 +89,9 @@ typedef struct {
  * llb_ai_validate_key – validate an API key.
  *
  * Parameters:
- *   raw_key    the X-Api-Key value or, when none was sent, the Bearer value
- *              of Authorization, scheme tag stripped ("" when neither;
- *              NUL-terminated C string)
+ *   raw_key    an X-Api-Key value the gateway keeps, non-empty and under 256
+ *              bytes; otherwise the Bearer value of Authorization, scheme
+ *              tag stripped ("" when neither; NUL-terminated C string)
  *   model_name model name parsed from the request body; pass "" if absent
  *   result     output structure filled on both allow and deny paths
  *

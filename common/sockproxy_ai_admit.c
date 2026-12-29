@@ -849,11 +849,12 @@ ai_gw_admit_decide(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res)
   int jwt_arm = (req->auth_mode == 3) ||
                 (req->auth_mode == 4 && api_key[0] == '\0');
 
-  /* The API-key arm reads the key from X-Api-Key, and from Authorization:
-   * Bearer when no X-Api-Key was sent: an OpenAI-compatible client is given
-   * a base URL and a key and sends the key that way. A present X-Api-Key
-   * decides alone and its refusal is final, as on mode 4: the Bearer value
-   * is not tried after it, so one request is one guess. A Bearer value is
+  /* An X-Api-Key value the gateway keeps, non-empty and under 256 bytes,
+   * decides alone and its refusal is final; otherwise the Bearer value is
+   * the key: an OpenAI-compatible client is given a base URL and a key and
+   * sends the key that way. The test of presence is mode 4's. The Bearer
+   * value is not tried after a kept X-Api-Key, and one that is not kept
+   * can be no key, so one request is one guess. A Bearer value is
    * held to the size an X-Api-Key value is captured at, so the two forms
    * accept the same keys; a longer one, and one dropped for its size, is no
    * key and is refused without asking the store. Mode 4 is not on this

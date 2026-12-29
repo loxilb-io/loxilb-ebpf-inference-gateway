@@ -1422,7 +1422,7 @@ test_net_row5_strict_binding_holds_the_credential(void)
 }
 
 /* The API-key arm takes the key from Authorization: Bearer when no
- * X-Api-Key was sent, which is how an OpenAI-compatible client sends it. */
+ * X-Api-Key value was kept, which is how an OpenAI-compatible client sends it. */
 static void
 test_apikey_arm_reads_a_bearer_key_when_no_x_api_key(void)
 {
@@ -1538,6 +1538,41 @@ test_apikey_arm_reads_a_bearer_key_when_no_x_api_key(void)
   assert(res.http_status == 401 && validate_key_seen[0] == '\0');
   req.bearer_oversize = 0;
 
+  /* An X-Api-Key that is empty, or 256 bytes and more, is not kept by
+   * either transport's capture (test_gate_by_rule.py, test_ai_security.c):
+   * the gate is handed "" and the Bearer value decides, on mode 1 as a key,
+   * on mode 4 as a token. The same test of presence on both. */
+  static const int both_modes[] = { 1, 4 };
+  for (size_t m = 0; m < 2; m++) {
+    req.api_key = "";
+    req.bearer = "Bearer tok";
+    req.jwt_profile = "p1";
+    req.auth_mode = both_modes[m];
+    reset_stubs();
+    validate_key_seen[0] = '\0';
+    assert(ai_gw_admit(&req, &res) == 0);
+    assert(validate_key_calls == (both_modes[m] == 1));
+    assert(validate_bearer_calls == (both_modes[m] == 4));
+    assert(strcmp(validate_key_seen, both_modes[m] == 1 ? "tok" : "") == 0);
+  }
+  /* The longest value that is kept decides alone, on both modes. */
+  {
+    char kept[AI_GW_API_KEY_CAP];
+    memset(kept, 'k', sizeof(kept) - 1);
+    kept[sizeof(kept) - 1] = '\0';
+    for (size_t m = 0; m < 2; m++) {
+      req.api_key = kept;
+      req.auth_mode = both_modes[m];
+      reset_stubs();
+      validate_key_decision = 1;
+      assert(ai_gw_admit(&req, &res) == -1);
+      assert(res.http_status == 401);
+      assert(validate_key_calls == 1 && validate_bearer_calls == 0);
+      assert(strlen(validate_key_seen) == AI_GW_API_KEY_CAP - 1);
+    }
+  }
+  req.api_key = "";
+
   /* The JWT modes are as they were: with no X-Api-Key the Bearer arm
    * decides, and a key sent that way is a token that does not verify. */
   static const int jwt_modes[] = { 3, 4 };
@@ -1551,7 +1586,7 @@ test_apikey_arm_reads_a_bearer_key_when_no_x_api_key(void)
     assert(res.auth_src == AI_GW_AUTH_SRC_BEARER);
   }
 
-  puts("PASS: the API-key arm reads a Bearer key only when no X-Api-Key was sent, marks it consumed, and leaves the JWT modes alone");
+  puts("PASS: the API-key arm reads a Bearer key only when no X-Api-Key value was kept, marks it consumed, and leaves the JWT modes alone");
 }
 
 /* Row 6: an enforcing service, no credential, and a binding that stands in

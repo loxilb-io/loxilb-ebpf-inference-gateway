@@ -1449,10 +1449,10 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
    *
    * Authorization is stripped, on any mode, only when its value decided
    * this request (the gate stamped auth_strip_authz): as the API key of a
-   * request without X-Api-Key, or as a JWT whose profile did not opt into
-   * passthrough. The gateway consumed that credential, and replaying it to
-   * a backend hands every backend operator a bearer credential they never
-   * needed. When X-Api-Key decided (mode 1, or mode 4 with a key present)
+   * request with no X-Api-Key value kept, or as a JWT whose profile did not
+   * opt into passthrough. The gateway consumed that credential, and
+   * replaying it to a backend hands every backend operator a bearer
+   * credential they never needed. When X-Api-Key decided (mode 1, or mode 4 with a key present)
    * Authorization rides through untouched.
    *
    * Injection (forward_identity) mirrors the inject_forwarded_headers
@@ -12501,11 +12501,19 @@ int sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node);
 
 /* Whether a read carrying more than one request is refused on this listener:
  * one with an L7 policy, or, before a protocol switch, one whose rules route
- * each request by its host, path or model. */
+ * each request by its host, path or model, or one that declares api_key_auth.
+ * The credential headers are stripped from one head, by the verdict on one
+ * request (ai_strip_upstream_api_key), so each request must have its own
+ * read. The first rule's declaration is the listener's: with a second rule
+ * the listener routes by request. */
 static int
 sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
 {
-  return l7_policy_on(node) || (!h1_switched && sp_listener_routes_by_request(node));
+  const proxy_epval_t *pool0 = sp_pool_first(node);
+
+  return l7_policy_on(node) ||
+         (!h1_switched && (sp_listener_routes_by_request(node) ||
+                           (pool0 && ai_security_should_strip_api_key(pool0->apikey_auth))));
 }
 
 /* A request head the gateway does not read as sent (a header name longer
@@ -16033,10 +16041,11 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             goto burst_break;
           return -1;
         }
-        /* On a listener with an L7 policy, or one whose rules route each
-         * request by its host, path or model, a read carrying more than one
-         * request is refused the same way: the parse phase would route and
-         * decide it by its last request. */
+        /* On a listener with an L7 policy, one whose rules route each
+         * request by its host, path or model, or one that declares
+         * api_key_auth, a read carrying more than one request is refused the
+         * same way: the parse phase would route and decide it by its last
+         * request. */
         if (pfe->head && ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start) &&
             sp_multi_read_refused((proxy_map_ent_t *)pfe->head, h1_switched)) {
           if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)

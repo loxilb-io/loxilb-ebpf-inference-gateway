@@ -29,6 +29,10 @@ request is routed to its own rule; these rows hold that the rest follows it:
   llmd     the class and the tenant are forwarded (fc_llmd_headers) for a
            request whose own rule has the option on, not for one that follows
            such a request on the connection to another rule.
+  multi    a read carrying more than one request is refused on a listener that
+           declares api_key_auth: the header strip acts on one head. The
+           bundled llhttp frames the reads; one request a read is not refused.
+  capture  which X-Api-Key values are kept: non-empty, under 256 bytes.
   static   what the guard rests on, read from the source: a request is
            complete at one place, every gate site resolves the request's
            rule before it reads the rule's kind, and that one pool is
@@ -185,6 +189,95 @@ int main(void)
   row(gated(0, 1) == 1, "gate streamed: first rule plain, the request's rule AI-gateway: gated");
   row(gated(1, 0) == 0, "gate streamed: first rule AI-gateway, the request's rule plain: not gated");
   printf("group gate: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+multi_rows = r'''
+#include "sockproxy_creq_block.h"
+#include "sockproxy_ka_leg.h"
+static int l7_on, routes;
+static int l7_policy_on(const proxy_map_ent_t *n) { (void)n; return l7_on; }
+static int sp_listener_routes_by_request(const proxy_map_ent_t *n) { (void)n; return routes; }
+/* MULTI */
+#define R1 "POST /a HTTP/1.1\r\nHost: a\r\nX-Api-Key: k\r\nContent-Length: 4\r\n\r\nbody"
+#define R2 "GET /b HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer k\r\n\r\n"
+static int f_begin(llhttp_t *p) { creq_block_msg_begin(p->data); return 0; }
+static int f_hdrs(llhttp_t *p) { creq_block_hdrs_done(p->data); return 0; }
+static int f_done(llhttp_t *p) { creq_block_msg_done(p->data); return 0; }
+/* The request framer over the reads, as creq_feed runs it; 1 when the last
+ * read is refused, -1 when an earlier one is. */
+static int refused(int policy, int switched, const char *const *reads, int n)
+{
+  llhttp_settings_t s;
+  llhttp_t p;
+  creq_block_t b;
+  int r = 0;
+
+  llhttp_settings_init(&s);
+  s.on_message_begin = f_begin; s.on_headers_complete = f_hdrs; s.on_message_complete = f_done;
+  llhttp_init(&p, HTTP_REQUEST, &s); p.data = &b;
+  creq_block_reset(&b);
+  memset(&first_pool, 0, sizeof(first_pool)); first_pool.apikey_auth = (uint8_t)policy;
+  for (int i = 0; i < n; i++) {
+    if (r) return -1;
+    creq_block_read_begin(&b);
+    if (llhttp_execute(&p, reads[i], strlen(reads[i])) != HPE_OK) return -2;
+    creq_block_read_end(&b, 1);
+    r = ka_read_multi(b.rd_msgs, b.at_start) && sp_multi_read_refused(&listener, switched);
+  }
+  return r;
+}
+#define READS(...) (const char *const[]){ __VA_ARGS__ }, (int)(sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *))
+int main(void)
+{
+  row(refused(1, 0, READS(R1 R2)) == 1, "multi: required, one rule that takes every request: two requests in one read: refused");
+  row(refused(2, 0, READS(R1 R2)) == 1, "multi: disabled: refused");
+  row(refused(3, 0, READS(R1 R2)) == 1, "multi: jwt: refused");
+  row(refused(4, 0, READS(R1 R2)) == 1, "multi: apikey-or-jwt: refused");
+  row(refused(1, 0, READS(R1, R2 R1)) == 1, "multi: required, two requests in a later read: refused");
+  row(refused(1, 0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy" R2)) == 1,
+      "multi: required, the end of a body and the next request in one read: refused");
+  row(refused(1, 0, READS(R1 "GET /b HT")) == 1, "multi: required, a request and the start of the next in one read: refused");
+  row(refused(0, 0, READS(R1 R2)) == 0, "multi: api_key_auth not declared: not refused, as before");
+  row(refused(1, 0, READS(R1)) == 0, "multi: required, one request in one read: not refused");
+  row(refused(1, 0, READS(R1, R2, R1)) == 0, "multi: required, keep-alive requests, each in its own read: not refused");
+  row(refused(1, 0, READS("GET /b HTTP/1.1\r\nHo", "st: a\r\n\r\n", R2)) == 0, "multi: required, a head cut over two reads: not refused");
+  row(refused(1, 0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy", R2)) == 0,
+      "multi: required, a body cut over two reads: not refused");
+  row(refused(1, 0, READS(R2 "\r\n", R2)) == 0, "multi: required, an empty line behind a request: not refused");
+  row(refused(1, 1, READS(R1 R2)) == 0, "multi: required, after a protocol switch: not refused");
+  routes = 1;
+  row(refused(0, 0, READS(R1 R2)) == 1, "multi: a listener that routes by request: refused, as before");
+  row(refused(0, 1, READS(R1 R2)) == 0, "multi: the same after a protocol switch: not refused, as before");
+  printf("group multi: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+capture_rows = r'''
+#include <strings.h>
+typedef struct { char last_header_name[256]; char x_api_key_raw[256]; } cap_t;
+static const char *h1_kept(size_t length)
+{
+  static cap_t c;
+  cap_t *pfe = &c;
+  static char at[400];
+
+  memset(at, 'k', sizeof(at)); memset(&c, 0, sizeof(c));
+  strcpy(c.last_header_name, "x-api-key");
+/* CAPTURE */
+  return c.x_api_key_raw;
+}
+int main(void)
+{
+  /* What is kept is what the admission gate calls a present X-Api-Key, on
+   * every mode; what is not kept is absent to it (test_ai_admit_identity). */
+  row(strlen(h1_kept(1)) == 1, "capture: an X-Api-Key of 1 byte is kept");
+  row(strlen(h1_kept(255)) == 255, "capture: an X-Api-Key of 255 bytes is kept whole");
+  row(strlen(h1_kept(256)) == 0, "capture: an X-Api-Key of 256 bytes is not kept, nor a part of it");
+  row(strlen(h1_kept(0)) == 0, "capture: an empty X-Api-Key is not kept");
+  printf("group capture: %d rows, %d failed\n", rows, bad);
   return bad != 0;
 }
 '''
@@ -710,6 +803,12 @@ with tempfile.TemporaryDirectory() as d:
     llmd = llmd_rows.replace('/* FORWARD */', body(http, 'static size_t\nsp_llmd_forward_headers('))
     failed += build_and_run('llmd', prefix + llmd, d) != 0
     sys.stdout.flush()
+    multi = body(http, 'static int\nsp_multi_read_refused(')
+    failed += build_and_run('multi', prefix + pred + multi_rows.replace('/* MULTI */', multi), d, ('llhttp.c', 'httpapi.c', 'http.c')) != 0
+    sys.stdout.flush()
+    capture = between(http, '  // AI Gateway: Extract X-Api-Key header for data-plane enforcement\n', '\n  }\n')
+    failed += build_and_run('capture', prefix + capture_rows.replace('/* CAPTURE */', capture), d) != 0
+    sys.stdout.flush()
     failed += static_rows() != 0
-print("test_gate_by_rule: ok" if not failed else "test_gate_by_rule: FAILED (%d of 9 groups)" % failed)
+print("test_gate_by_rule: ok" if not failed else "test_gate_by_rule: FAILED (%d of 11 groups)" % failed)
 sys.exit(1 if failed else 0)
