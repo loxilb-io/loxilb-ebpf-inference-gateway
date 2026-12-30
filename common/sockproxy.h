@@ -1451,6 +1451,8 @@ struct proxy_fd_ent {
   int http_body_complete;
   sp_pd_reply_t pd_reply; /* terminal native refusal output, owner worker only */
   uint8_t http_pipelined; /* a second message began in the same buffered request */
+  uint8_t buf_bearer_key;  /* a Bearer value was the API key of a request in this buffer */
+  uint32_t buf_reqs_done;  /* requests the routing parser completed in this buffer */
   size_t http_first_content_length;
   uint8_t http_first_body_media, http_first_chunked;
   /* Spans of the current llhttp header field/value in the retained rcvbuf. */

@@ -12041,6 +12041,8 @@ sp_h1_admit_apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent,
            adm.net_identity);
   pfe->auth_src = adm.auth_src;
   pfe->auth_strip_authz = (adm.auth_flags & AI_GW_AUTHF_STRIP_AUTHZ) ? 1 : 0;
+  if (pfe->auth_strip_authz && pfe->auth_src != AI_GW_AUTH_SRC_BEARER)
+    pfe->buf_bearer_key = 1;
   pfe->auth_fwd_identity = (adm.auth_flags & AI_GW_AUTHF_FWD_IDENTITY) ? 1 : 0;
   pfe->auth_jwt_capable = pool0 &&
     (pool0->apikey_auth == 3 || pool0->apikey_auth == 4) ? 1 : 0;
@@ -12658,6 +12660,8 @@ handle_on_message_complete(llhttp_t* parser)
     pfe->http_first_body_media = pfe->http_body_media;
     pfe->http_first_chunked = pfe->json_guard_chunked;
   }
+  if (pfe->odir == 0)
+    pfe->buf_reqs_done++;
   pfe->http_pok = 1;
   pfe->http_body_complete = 1;
   if (pfe->json_guard_active &&
@@ -16543,6 +16547,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           return -1;
         }
 
+        if (pfe->parsed_off == 0) {
+          pfe->buf_bearer_key = 0;
+          pfe->buf_reqs_done = 0;
+        }
         // Reset flags before parsing
         if (pfe->parsed_off == 0)
           pfe->http_pipelined = 0;
@@ -16805,6 +16813,21 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           if ((pfe->http_hok && pfe->http_body_complete && pfe->is_streamable) ||
               (pfe->http_pok && pfe->http_body_complete && !pfe->is_streamable)) {
             // Now we have the complete HTTP request (or early trigger for large streamable content)
+
+            /* More than one request in the buffer, each whole one past the
+             * gate, and a Bearer value was the API key of one. Authorization is
+             * removed by one request's verdict and the connection holds the
+             * last one's, so the key could reach a backend: refused 400,
+             * nothing relayed. None of the buffer's own requests is owed an
+             * answer. */
+            if (pfe->http_pipelined && pfe->buf_bearer_key) {
+              uint32_t framed = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+              uint32_t before = framed > pfe->buf_reqs_done ? framed - pfe->buf_reqs_done : 0;
+
+              if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, HPE_OK, before) > 0)
+                goto burst_break;
+              return -1;
+            }
 
             /* Admission before the first backend byte, for the request
              * shape the parser's own gate cannot see: a streamed body is
