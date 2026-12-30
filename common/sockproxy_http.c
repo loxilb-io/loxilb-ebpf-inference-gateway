@@ -1381,6 +1381,41 @@ sp_resp_strip_refusal_mark(proxy_fd_ent_t *client, uint8_t *buf, size_t buflen)
   }
 }
 
+/* X-Api-Key removed from the head of every request after the first in
+ * buf[0, *len), which begins at a request's first byte. The first head is
+ * ai_strip_upstream_api_key's. It is the rule's declaration that removes the
+ * header, so no request's verdict is needed. Only the bytes from a request's
+ * start to its blank line are looked at, never a body; a last head that is
+ * not whole stays as it is. The heads are taken from the last: a removal
+ * moves only the bytes after it. -1: the requests cannot all be found
+ * (sp_fwd_for_starts), and the bytes must not be relayed. */
+static int
+sp_strip_key_later_heads(proxy_fd_ent_t *pfe, uint8_t *buf, size_t *len)
+{
+  const proxy_epval_t *pool = pfe->epv ? (proxy_epval_t *)pfe->epv : sp_pool_first(pfe->head);
+  size_t starts[SP_FWD_FOR_MAX_REQS];
+  int n;
+
+  if (!pool || !ai_security_should_strip_api_key(pool->apikey_auth))
+    return 0;
+  n = sp_fwd_for_starts(buf, *len, starts, SP_FWD_FOR_MAX_REQS);
+  if (n < 0) {
+    log_debug("[KEY_STRIP] fd=%d the request heads cannot all be found: "
+              "nothing relayed, closing", pfe->fd);
+    return -1;
+  }
+  while (--n > 0) {
+    size_t off = starts[n], mlen;
+
+    while (off < *len && (buf[off] == '\r' || buf[off] == '\n'))
+      off++;     /* empty lines ahead of a request */
+    mlen = *len - off;
+    (void)l7h1_strip_header(buf + off, &mlen, "X-Api-Key");
+    *len = off + mlen;
+  }
+  return 0;
+}
+
 /*
  * ai_strip_upstream_api_key — remove the caller's X-Api-Key from a request on
  * its way to the backend. Returns the (possibly shrunk) buffer length.
@@ -12006,6 +12041,8 @@ sp_h1_admit_apply(proxy_fd_ent_t *pfe, proxy_map_ent_t *hent,
            adm.net_identity);
   pfe->auth_src = adm.auth_src;
   pfe->auth_strip_authz = (adm.auth_flags & AI_GW_AUTHF_STRIP_AUTHZ) ? 1 : 0;
+  if (pfe->auth_strip_authz && pfe->auth_src != AI_GW_AUTH_SRC_BEARER)
+    pfe->buf_bearer_key = 1;
   pfe->auth_fwd_identity = (adm.auth_flags & AI_GW_AUTHF_FWD_IDENTITY) ? 1 : 0;
   pfe->auth_jwt_capable = pool0 &&
     (pool0->apikey_auth == 3 || pool0->apikey_auth == 4) ? 1 : 0;
@@ -12507,21 +12544,40 @@ static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
  * caller, rather than in sockproxy_ep.h. */
 int sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node);
 
-/* Whether a read carrying more than one request is refused on this listener:
- * one with an L7 policy, or, before a protocol switch, one whose rules route
- * each request by its host, path or model, or one that declares api_key_auth.
- * The credential headers are stripped from one head, by the verdict on one
- * request (ai_strip_upstream_api_key), so each request must have its own
- * read. The first rule's declaration is the listener's: with a second rule
- * the listener routes by request. */
+/* Whether a rule that declares api_key_auth takes one request a read. A read
+ * with several requests is served only where no header is set or removed by a
+ * single request's verdict. Whoever adds such a header edit adds its term
+ * here, or applies the edit to every head of the read. The terms: a
+ * prefill/decode rule (sp_pd_multi_read), a rule that takes a JWT, one that
+ * forwards network identity, one with fc_llmd_headers on, and an AI-gateway
+ * rule while the class stage is on. A rule that declares nothing is not
+ * asked. */
 static int
-sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
+sp_rule_one_request_a_read(proxy_map_ent_t *node)
 {
   const proxy_epval_t *pool0 = sp_pool_first(node);
 
+  if (!pool0 || !ai_security_should_strip_api_key(pool0->apikey_auth))
+    return 0;
+  return pool0->pd_disagg_enabled ||
+         pool0->apikey_auth == 3 || pool0->apikey_auth == 4 ||
+         proxy_svc_forwards_netid(node) ||
+         pool0->fc.cfg.llmd_headers ||
+         (pool0->ai_gw_mode && ai_gw_class_on());
+}
+
+/* Whether a read carrying more than one request is refused on this listener:
+ * one with an L7 policy, or, before a protocol switch, one whose rules route
+ * each request by its host, path or model, or one whose rule takes one
+ * request a read. On any other rule each request of the read is checked on
+ * its own before the read is forwarded. The first rule's declaration is the
+ * listener's: with a second rule the listener routes by request. */
+static int
+sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
+{
   return l7_policy_on(node) ||
          (!h1_switched && (sp_listener_routes_by_request(node) ||
-                           (pool0 && ai_security_should_strip_api_key(pool0->apikey_auth))));
+                           sp_rule_one_request_a_read(node)));
 }
 
 /* A request head the gateway does not read as sent (a header name longer
@@ -12623,6 +12679,8 @@ handle_on_message_complete(llhttp_t* parser)
     pfe->http_first_body_media = pfe->http_body_media;
     pfe->http_first_chunked = pfe->json_guard_chunked;
   }
+  if (pfe->odir == 0)
+    pfe->buf_reqs_done++;
   pfe->http_pok = 1;
   pfe->http_body_complete = 1;
   if (pfe->json_guard_active &&
@@ -14959,6 +15017,15 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
 
     /* Drop the tenant credential before it leaves the gateway. Runs after the
      * header policy so an operator-configured rule cannot re-add it. */
+    if (pfe->http_pipelined) {
+      size_t key_len = pfe->rcv_off;
+
+      if (sp_strip_key_later_heads(pfe, pfe->rcvbuf, &key_len) < 0) {
+        sp_client_refused_close(pfe);
+        return SP_FWD_RESTART;
+      }
+      pfe->rcv_off = key_len;
+    }
     pfe->rcv_off = ai_strip_upstream_api_key(pfe, pfe->rcvbuf, pfe->rcv_off,
                                              SP_SOCK_MSG_LEN, 1);
     pfe->rcv_off = sp_llmd_forward_headers(pfe, pfe->rcvbuf, pfe->rcv_off,
@@ -16106,9 +16173,9 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           return -1;
         }
         /* On a listener with an L7 policy, one whose rules route each
-         * request by its host, path or model, or one that declares
-         * api_key_auth, a read carrying more than one request is refused the
-         * same way: the parse phase would route and decide it by its last
+         * request by its host, path or model, or one whose rule takes one
+         * request a read, a read carrying more than one is refused the same
+         * way: the parse phase would route and decide it by its last
          * request. */
         if (pfe->head && ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start) &&
             sp_multi_read_refused((proxy_map_ent_t *)pfe->head, h1_switched)) {
@@ -16499,6 +16566,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           return -1;
         }
 
+        if (pfe->parsed_off == 0) {
+          pfe->buf_bearer_key = 0;
+          pfe->buf_reqs_done = 0;
+        }
         // Reset flags before parsing
         if (pfe->parsed_off == 0)
           pfe->http_pipelined = 0;
@@ -16761,6 +16832,24 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           if ((pfe->http_hok && pfe->http_body_complete && pfe->is_streamable) ||
               (pfe->http_pok && pfe->http_body_complete && !pfe->is_streamable)) {
             // Now we have the complete HTTP request (or early trigger for large streamable content)
+
+            /* More than one request in the buffer, each whole one past the
+             * gate. Refused 400, nothing relayed, when a Bearer value was the
+             * API key of one, and on a rule that enforces api_key_auth when
+             * the last request's body has not all arrived: the gate decides a
+             * request behind another once it is whole. None of the buffer's
+             * own requests is owed an answer. */
+            if (pfe->http_pipelined &&
+                (pfe->buf_bearer_key ||
+                 (pfe->creq_blk.open && ins_pool0 &&
+                  ins_pool0->apikey_auth != 0 && ins_pool0->apikey_auth != 2))) {
+              uint32_t framed = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+              uint32_t before = framed > pfe->buf_reqs_done ? framed - pfe->buf_reqs_done : 0;
+
+              if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, HPE_OK, before) > 0)
+                goto burst_break;
+              return -1;
+            }
 
             /* Admission before the first backend byte, for the request
              * shape the parser's own gate cannot see: a streamed body is
@@ -17494,6 +17583,15 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * looks like a header), and a backend's bytes are never a request.
        * Nothing is injected: no gate admitted this read. */
       if (!pfe->odir && pfe->creq_blk.hdr_block) {
+        if (pfe->creq_blk.rd_msgs > 1) {
+          size_t key_len = (size_t)rc;
+
+          if (sp_strip_key_later_heads(pfe, pfe->rcvbuf, &key_len) < 0) {
+            sp_client_refused_close(pfe);
+            return -1;
+          }
+          rc = (ssize_t)key_len;
+        }
         rc = (ssize_t)ai_strip_upstream_api_key(pfe, pfe->rcvbuf, (size_t)rc,
                                                 SP_SOCK_MSG_LEN, 0);
         rc = (ssize_t)sp_llmd_forward_headers(pfe, pfe->rcvbuf, (size_t)rc,

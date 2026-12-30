@@ -15,8 +15,10 @@ connection struct; the client is one end of a socket pair. Rows:
   settle  the refusal changes nothing the earlier request is still settled by.
   pd      a read with more than one request on a prefill/decode rule that
           declares api_key_auth gets the answer pd_check_request_body gives
-          the same client, and nothing is relayed; any other rule that
-          declares it gets bad_request.
+          the same client, and nothing is relayed; a listener that routes
+          by request, or whose rule takes a JWT, gets bad_request. A rule
+          with required or disabled alone does not refuse the read here
+          (test_multi_read_served.c).
 """
 import os
 from pathlib import Path
@@ -41,6 +43,8 @@ def func(decl):
     return cut(decl, decl)
 
 
+# Which rules take one request a read, where the tree has it.
+ONE = "static int\nsp_rule_one_request_a_read("
 defines = "\n".join(re.findall(r"^#define (?:RID_FWD_TAKEN|RID_FWD_PREV_SEEN|SP_RAW_REFUSAL_MAX)\s+\w+", source, re.M))
 parts = [
     defines,
@@ -57,6 +61,7 @@ parts = [
     func("static void\nsp_client_refused_close("),
     func("static ssize_t\nsp_raw_refusal_write("),
     func("static int sp_mcp_enabled("),
+    *([func(ONE)] if ONE in source else []),
     func("static int\nsp_multi_read_refused("),
     cut("static void\ncresp_head_push(", "\ncreq_feed("),
     func("static int\nsp_client_tx_queued("),
@@ -124,6 +129,8 @@ void hc_req_headers_done(proxy_fd_ent_t *p) { (void)p; }
 proxy_epval_t *sp_pool_first(const proxy_map_ent_t *e) { return e ? &pool : NULL; }
 int sp_listener_routes_by_request(const proxy_map_ent_t *n) { (void)n; return routes; }
 int ai_security_should_strip_api_key(uint8_t policy) { return policy != 0; }
+int proxy_svc_forwards_netid(proxy_map_ent_t *n) { (void)n; return 0; }
+int ai_gw_class_on(void) { return 0; }
 uint64_t get_timestamp_ns(void) { return 1; }
 /* Named by a part of sockproxy_pd_core.c no row reaches; a sanitizer build keeps it. */
 int extract_usage_tokens(const char *b, size_t n, int *pt, int *ct) { (void)b; (void)n; (void)pt; (void)ct; return 0; }
@@ -274,7 +281,7 @@ int main(void)
 
   log_set_quiet(1);
   context.ns = &context;
-  rule(1, 0, 0, 0);
+  rule(1, 0, 1, 0);
   p = conn(); served(p); r = client_read(p, R2 R1); finish(p);
   row(r == -1 && early("bad_request") && names_nobody(), "record: a served request, then two requests in one read: the 400 names nobody");
   p = conn(); served(p); r = client_read(p, "\x01\x02 / HTTP/1.1\r\n\r\n"); finish(p);
@@ -294,10 +301,10 @@ int main(void)
         k ? "settle: after the refusal of one that cannot be parsed, the same" :
             "settle: after the refused read the earlier request's completion carries its own tenant, key and user");
   }
-  rule(1, 0, 0, 1);
+  rule(1, 0, 1, 1);
   p = conn(); served(p); r = client_read(p, R2 R1); finish(p);
   row(r == -1 && names_nobody(), "record: the same on an MCP rule: the refusal names nobody");
-  rule(1, 0, 0, 0);
+  rule(1, 0, 1, 0);
   p = conn(); r = client_read(p, R1 R2); finish(p);
   row(r == -1 && early("bad_request") && names_nobody(), "record: two requests in a connection's first read: the 400 names nobody");
   /* The routing parser has begun request 2: ID and identity are its own. */
@@ -351,7 +358,12 @@ int main(void)
     char what[96];
     rule(policy, 0, 0, 0);
     p = conn(); r = client_read(p, R1 R2); finish(p);
-    snprintf(what, sizeof(what), "pd: not a prefill/decode rule, api_key_auth mode %d: bad_request", policy);
+    snprintf(what, sizeof(what), "pd: not a prefill/decode rule, api_key_auth mode %d: %s", policy,
+             policy <= 2 ? "left to the parse phase" : "bad_request, the 400 names nobody");
+    row(policy <= 2 ? r == 0 && !got[0] && !denies : r == -1 && early("bad_request") && names_nobody(), what);
+    rule(policy, 0, 1, 0);
+    p = conn(); r = client_read(p, R1 R2); finish(p);
+    snprintf(what, sizeof(what), "pd: the same on a listener that routes by request, mode %d: bad_request", policy);
     row(r == -1 && early("bad_request"), what);
   }
   sp_pd_refusal_tick();
