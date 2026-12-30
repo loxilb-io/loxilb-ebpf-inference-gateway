@@ -1043,8 +1043,9 @@ proxy_setup_ep__(uint32_t xip, uint16_t xport, uint8_t protocol,
       found_ent = node;  // Save for catalog_id lookup
       if (pfe && node->val.ephash == NULL) {
         /* A listener kept after its last rule was deleted (the rule delete
-         * keeps the socket so a client sees an HTTP error, not a refused
-         * connection, until a rule takes the address again). Say that,
+         * keeps the socket for about 2 s so a client sees an HTTP error, not
+         * a refused connection, while a rule is replaced), or a connection
+         * that is older than the close. Say that,
          * not "no pool for this model": the request named a model the
          * operator may well serve elsewhere, and the "model_unavailable"
          * answer sent operators to the pools instead of the rule table.

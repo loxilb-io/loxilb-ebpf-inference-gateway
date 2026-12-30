@@ -3,17 +3,19 @@
  * test_held_conn.c - what an HTTP/1.1 client connection does once the pool it
  * was routed to is out of its listener's table (sockproxy_held_conn.h).
  *
- * Four tables:
+ * Five tables:
  *   - the client read: pool unlinked x read begins between requests x read
  *     begins a request x answer owed;
  *   - whether a connection is idle for the 1 Hz pass;
  *   - a connection marked to end: when its owed answers are out;
- *   - the 1 Hz pass: how long the listener has had no pool x idle.
+ *   - the 1 Hz pass: how long the listener has had no pool x idle;
+ *   - the 1 Hz pass: when it closes the listener itself.
  *
  * Build (wired into `make test_heldconn`):
  *   gcc -Wall -Wextra -Werror -o test_held_conn test_held_conn.c -I.
  */
 
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -134,6 +136,24 @@ test_idle_close(void)
   CHECK(SP_HELD_EMPTY_MS == 2000u, "the bound is 2 s");
 }
 
+static void
+test_listener_close(void)
+{
+  const uint64_t t = 100000;
+  const int fd = 7;
+
+  CHECK(!sp_held_listener_close(IPPROTO_TCP, fd, 0, t), "listener with a pool: open");
+  CHECK(!sp_held_listener_close(IPPROTO_TCP, fd, t, t), "listener empty just now: open");
+  CHECK(!sp_held_listener_close(IPPROTO_TCP, fd, t, t + SP_HELD_EMPTY_MS - 1),
+        "listener empty for less than 2 s (a replace's remove and create): open");
+  CHECK(sp_held_listener_close(IPPROTO_TCP, fd, t, t + SP_HELD_EMPTY_MS), "listener empty for 2 s: closed");
+  CHECK(sp_held_listener_close(IPPROTO_TCP, fd, t, t + 60000), "listener empty for a minute: closed");
+  CHECK(!sp_held_listener_close(IPPROTO_TCP, fd, t + 1, t), "empty time ahead of the clock: open");
+  CHECK(!sp_held_listener_close(IPPROTO_SCTP, fd, t, t + 60000), "SCTP listener empty for a minute: never closed");
+  CHECK(!sp_held_listener_close(IPPROTO_TCP, -1, t, t + 60000), "listener closed already: not closed again");
+  CHECK(!sp_held_listener_close(IPPROTO_TCP, 0, t, t + 60000), "listener without a socket number: not closed");
+}
+
 int
 main(void)
 {
@@ -142,6 +162,7 @@ main(void)
   test_end_due();
   test_idle();
   test_idle_close();
+  test_listener_close();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

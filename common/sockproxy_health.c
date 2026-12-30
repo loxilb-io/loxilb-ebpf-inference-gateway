@@ -1738,6 +1738,18 @@ check_draining_endpoints(void)
         }
         pfe = pfe_next;
       }
+      /* The listening socket of an address without a rule goes the same way.
+       * Its number is forgotten here, so the hangup takes down that one
+       * entry and none of the address's clients; a rule that returns opens
+       * another socket (proxy_takeover_prepare). */
+      if (sp_held_listener_close(held_node->key.protocol, held_node->val.main_fd,
+                                 empty_since, radix_now_ms)) {
+        log_info("sockproxy : %s:%u has no rule, listener closed",
+                 inet_ntoa(*(struct in_addr *)&held_node->key.xip),
+                 ntohs(held_node->key.xport));
+        shutdown(held_node->val.main_fd, SHUT_RDWR);
+        held_node->val.main_fd = -1;
+      }
       held_node = held_node->next;
     }
   }

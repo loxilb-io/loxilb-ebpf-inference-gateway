@@ -1636,7 +1636,9 @@ proxy_delete_entry__(proxy_ent_t *ent, proxy_arg_t *arg, int *mfd,
      * keep the TCP listener socket open.  Incoming connections will be served
      * HTTP 503 by the existing "no matching model pool" path in sockproxy_ep.c
      * rather than getting a TCP connection-refused.  This prevents curl(000)
-     * and provides a clean HTTP error to callers.
+     * and provides a clean HTTP error to callers while a rule is replaced (a
+     * remove and a create).  Without a new rule the 1 Hz pass closes the
+     * socket after SP_HELD_EMPTY_MS (sockproxy_held_conn.h; TCP only).
      *
      * We still clean up per-VIP conversation state here because it is no
      * longer valid, but we intentionally skip node-unlinking and fd-closing
@@ -1661,10 +1663,11 @@ proxy_delete_entry__(proxy_ent_t *ent, proxy_arg_t *arg, int *mfd,
 
     /* Do NOT unlink the node — keep it in the proxy list so the listening
      * socket fd remains registered with the notifier and new connections are
-     * accepted.  The empty ephash causes sockproxy_ep to send HTTP 503. */
+     * accepted until the 1 Hz pass closes it.  The empty ephash causes
+     * sockproxy_ep to send HTTP 503. */
 
     /* Do NOT return main_fd — caller would close() it which would stop the
-     * listener. We intentionally leave it open. */
+     * listener at once. */
 
     // Note: Global SSL certificates are NOT cleaned up here
     // They remain available for other proxies that may use the same hostname
