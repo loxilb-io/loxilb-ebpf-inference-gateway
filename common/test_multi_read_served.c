@@ -498,12 +498,13 @@ _Static_assert(sizeof(TRAP) - 1 == 58, "the Content-Length below");
 #define CHUNKED(type, h) "POST /v1/completions HTTP/1.1\r\nHost: h\r\nContent-Type: " type \
                 "\r\nTransfer-Encoding: chunked\r\n" h "\r\n"
 
-/* A last request whose body is cut over two reads. On a rule that counts as
- * an AI gateway's the answers are 200 and 400. That is the answer of
- * v0.9.9.2's code as well, kept here unchanged. */
-#define CUT_FIRST POST(KEY) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n" \
-                  "Content-Type: application/json\r\nContent-Length: 42\r\n" KEY "\r\n" \
-                  "{\"model\":\"m\","
+/* A last request whose body is cut over two reads. With SSE mode, on a rule
+ * that does not enforce api_key_auth, the answers are 200 and 400. That is
+ * the answer of v0.9.9.2's code as well, kept here unchanged. A rule that
+ * enforces refuses the read (unfinished_last). */
+#define CUT_HEAD(h) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n" \
+                    "Content-Type: application/json\r\nContent-Length: 42\r\n" h "\r\n"
+#define CUT_FIRST POST(KEY) CUT_HEAD(KEY) "{\"model\":\"m\","
 #define CUT_REST  "\"max_tokens\":8,\"prompt\":\"hi\"}"
 
 static int
@@ -546,9 +547,10 @@ cut_last_body(uint16_t port, const char *rule, int declared)
 
 /* The shapes of several requests a listener that declares nothing relays as
  * they come: each is served on `port` too, with `keys` fields per request
- * left at the backend. ai: the rule counts as an AI gateway's. */
+ * left at the backend. ai: the rule counts as an AI gateway's; enforces: it
+ * checks the key. */
 static void
-shapes(uint16_t port, const char *rule, int keys, int ai)
+shapes(uint16_t port, const char *rule, int keys, int ai, int enforces)
 {
   static char near_limit[768 * 1024 + 1024], sent[sizeof(near_limit)], name[192];
   /* TestEppPdNonPdPipeline: a body 64 bytes under the inspected size, cut 64
@@ -563,7 +565,10 @@ shapes(uint16_t port, const char *rule, int keys, int ai)
          CHUNKED("application/json", KEY) CHUNKS GET(KEY), 2, 2 * keys, 0, CHUNKS);
   served(port, NAME("a chunked text request, then one"),
          CHUNKED("text/plain", KEY) CHUNKS GET(KEY), 2, 2 * keys, 0, CHUNKS);
-  if (ai)
+  if (enforces)
+    refused(port, NAME("a last request whose body has arrived in part: refused"),
+            CUT_FIRST, CUT_REST, "400");
+  else if (ai)
     cut_last_body(port, rule, 1);
   else
     served_in_two(port, NAME("a last request whose body has arrived in part"),
@@ -646,6 +651,36 @@ after_stream(uint16_t port, const char *rule, int kind, const char *first, const
   put(fd, tail);
   served_on(fd, name, 2, 0, 0, body);
   close(fd);
+}
+
+/* On a rule that enforces api_key_auth: a read with several requests, the
+ * last of which has not all arrived. */
+static void
+unfinished_last(uint16_t port)
+{
+  static const char text[] = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\n"
+                             "Content-Length: 100000\r\n" KEY "\r\nbbbb";
+  static char sent[1024];
+  int fd;
+
+#define NAME(what) "required, a last request whose body has arrived in part, " what ": refused"
+  refused(port, NAME("no key"), POST(KEY) CUT_HEAD("") "{", NULL, "400");
+  refused(port, NAME("a restricted key"), POST(KEY) CUT_HEAD(LIMITED) "{", NULL, "400");
+  assert(snprintf(sent, sizeof(sent), "%s%s", POST(KEY), text) < (int)sizeof(sent));
+  refused(port, NAME("a large text body"), sent, NULL, "400");
+  refused(port, NAME("the third of three"), POST(KEY) GET(KEY) CUT_HEAD(KEY) "{", NULL, "400");
+  refused(port, NAME("its head cut over two reads"), POST(KEY) "POST /v1/compl",
+          "etions HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
+          "Content-Length: 42\r\n" KEY "\r\n{", "400");
+  fd = dial(port);
+  forget();
+  put(fd, GET(KEY));
+  served_on(fd, "required, kept connection, before an unfinished last request", 1, 0, 0, "");
+  refused_on(fd, NAME("in a later read of a kept connection"), POST(KEY) CUT_HEAD(KEY) "{",
+             NULL, "400");
+  refused(port, "required, none, then one whose body has arrived in part: the gate's answer",
+          POST("") CUT_HEAD(KEY) "{", NULL, "401");
+#undef NAME
 }
 
 /* A rule that takes one request a read: one is served, more are refused.
@@ -758,6 +793,8 @@ main(void)
   refused(required, "Bearer, and a later request whose body has arrived in part",
           POST(BEARER) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n"
           "Content-Type: application/json\r\nContent-Length: 42\r\n" KEY "\r\n{", NULL, "400");
+  unfinished_last(required);
+
   /* Rules that take one request a read. */
   refused(jwt, "jwt, two tokens", POST(TOKEN) GET(TOKEN), NULL, "400");
   refused(either, "apikey-or-jwt, two keys", POST(KEY) GET(KEY), NULL, "400");
@@ -804,11 +841,12 @@ main(void)
     after_stream(required, "required", kind, BEARER, BEARER, "Bearer, Bearer", NULL);
   }
 
-  /* What an undeclared rule serves, one with disabled or required serves. */
-  shapes(none, "not declared", 1, 0);
-  shapes(disabled, "disabled", 0, 0);
-  shapes(disabled_sse, "disabled with sse_mode", 0, 1);
-  shapes(required, "required", 0, 1);
+  /* What an undeclared rule serves, one with disabled or required serves,
+   * but for a last request that has not all arrived. */
+  shapes(none, "not declared", 1, 0, 0);
+  shapes(disabled, "disabled", 0, 0, 0);
+  shapes(disabled_sse, "disabled with sse_mode", 0, 1, 0);
+  shapes(required, "required", 0, 1, 1);
   /* The control: nothing is declared, so api_key_auth plays no part. */
   cut_last_body(none_sse, "not declared, with sse_mode", 0);
 

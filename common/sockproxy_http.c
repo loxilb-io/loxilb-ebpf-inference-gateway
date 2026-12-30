@@ -16834,12 +16834,15 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             // Now we have the complete HTTP request (or early trigger for large streamable content)
 
             /* More than one request in the buffer, each whole one past the
-             * gate, and a Bearer value was the API key of one. Authorization is
-             * removed by one request's verdict and the connection holds the
-             * last one's, so the key could reach a backend: refused 400,
-             * nothing relayed. None of the buffer's own requests is owed an
-             * answer. */
-            if (pfe->http_pipelined && pfe->buf_bearer_key) {
+             * gate. Refused 400, nothing relayed, when a Bearer value was the
+             * API key of one, and on a rule that enforces api_key_auth when
+             * the last request's body has not all arrived: the gate decides a
+             * request behind another once it is whole. None of the buffer's
+             * own requests is owed an answer. */
+            if (pfe->http_pipelined &&
+                (pfe->buf_bearer_key ||
+                 (pfe->creq_blk.open && ins_pool0 &&
+                  ins_pool0->apikey_auth != 0 && ins_pool0->apikey_auth != 2))) {
               uint32_t framed = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
               uint32_t before = framed > pfe->buf_reqs_done ? framed - pfe->buf_reqs_done : 0;
 
