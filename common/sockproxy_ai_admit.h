@@ -220,7 +220,7 @@ typedef struct ai_gw_admit_result {
   ai_gw_admit_stage_t   stage;
 
   /* DENY: what the caller's response must carry. retry_body selects the
-   * {"error","retry_after"} body shape (rate/reserve arms); otherwise the
+   * {"error","retry_after"} body shape (rate, temporary reserve); else the
    * {"error","message"} shape is used. These mirror the exact wire bodies
    * the inlined gate produced. */
   int  http_status;

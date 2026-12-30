@@ -120,6 +120,8 @@ static struct {
   int  default_tokens;
   int  rc;          /* forced return */
   int  shrink;      /* tokens the quota takes off the default it was asked */
+  int  hint;        /* a refusal's retry hint; 0 = 5 s */
+  int  never_fits;  /* the refusal is for good: its own code and no hint */
 } rs_stub;
 
 int
@@ -246,8 +248,10 @@ llb_ai_token_quota_reserve(char *tenant_id, char *model_name,
   rs_stub.default_tokens = default_tokens;
   if (rs_stub.rc != 0) {
     result->decision = 3;
-    result->retry_after = 5;
-    strcpy(result->error_code, "token_quota_would_exceed");
+    result->retry_after = rs_stub.never_fits ? 0 :
+                          rs_stub.hint ? rs_stub.hint : 5;
+    strcpy(result->error_code, rs_stub.never_fits ?
+           "token_reservation_too_large" : "token_quota_would_exceed");
     return rs_stub.rc;
   }
   *res_epoch = 77;
@@ -778,6 +782,41 @@ test_reserve_refusal_reports_the_firm_claim(void)
   assert(rs_stub.default_tokens == 512);
   assert(res.reserved_toks == 7);
   assert(res.res_epoch == 0 && res.reservation_clamped == 0);
+}
+
+/* The reserve arm reads the hint: 0 is a claim that can never fit and any
+ * other hint a shortfall that passes. The Go side never sends 0 for the
+ * second (tokenQuotaRefusal), and here its smallest hint, 1 s, must still
+ * give the retry answer. */
+static void
+test_reserve_refusal_hint_selects_the_answer(void)
+{
+  ai_gw_req_ctx_t req = default_resv_req(0);
+  ai_gw_admit_result_t res;
+
+  for (int hint = 1; hint <= 60; hint += 59) {
+    reset_stubs();
+    rs_stub.rc = -1;
+    rs_stub.hint = hint;
+    assert(ai_gw_admit(&req, &res) == -1);
+    assert(res.stage == AI_GW_STAGE_RESERVE && res.http_status == 429);
+    assert(res.retry_after == hint && res.retry_body == 1);
+    assert(strcmp(res.error_code, "token_quota_would_exceed") == 0);
+    assert(res.error_msg[0] == '\0');
+  }
+
+  reset_stubs();
+  rs_stub.rc = -1;
+  rs_stub.never_fits = 1;
+  assert(ai_gw_admit(&req, &res) == -1);
+  assert(res.verdict == AI_GW_ADMIT_DENY);
+  assert(res.stage == AI_GW_STAGE_RESERVE && res.http_status == 429);
+  assert(res.retry_after == 0 && res.retry_body == 0);
+  assert(strcmp(res.error_code, "token_reservation_too_large") == 0);
+  /* Whole, not cut at the size of error_msg. */
+  assert(strstr(res.error_msg, "raise the limit") != NULL);
+  assert(res.res_epoch == 0);
+  assert(deny_stub.calls == 1);
 }
 
 /* A streamed body shows the gate a prefix: a ceiling it does not show is a
@@ -2971,6 +3010,7 @@ main(void)
   test_default_reservation_is_the_routed_rules();
   test_clamped_default_is_admitted_with_what_was_granted();
   test_reserve_refusal_reports_the_firm_claim();
+  test_reserve_refusal_hint_selects_the_answer();
   test_default_reservation_covers_a_streamed_body();
   test_prefix_only_without_length_reserves_nothing();
   test_prefix_only_missing_credential_is_refused();
