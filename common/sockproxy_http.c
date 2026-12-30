@@ -12537,7 +12537,7 @@ static int sp_mcp_h1_complete(proxy_fd_ent_t *pfe, llhttp_t *parser)
   return 0;
 }
 
-static int sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before);
+static int sp_answer_owed_unsent(proxy_fd_ent_t *pfe, uint32_t held, uint32_t *before);
 static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
 
 /* HTTP/1.1 keep-alive routing (sockproxy_ep.c). Declared here, its one
@@ -12591,7 +12591,7 @@ sp_h1_head_refuse(proxy_fd_ent_t *pfe, const char *code)
 {
   uint32_t before;
 
-  if (sp_answer_owed_before(pfe, &before)) {
+  if (sp_answer_owed_unsent(pfe, pfe->buf_reqs_done + !pfe->creq_blk.open, &before)) {
     log_debug("[H1_HEAD_REFUSE] fd=%d %s while an answer is owed: nothing written, "
               "the connection ends", pfe->fd, code);
     (void)sp_l7_end_owed(pfe, before);
@@ -15703,6 +15703,19 @@ sp_answer_owed_before(proxy_fd_ent_t *pfe, uint32_t *before)
          sp_client_tx_queued(pfe);
 }
 
+/* The same with `held` of the framed requests still in the buffer, the one
+ * being decided included: none was sent, so none is owed an answer. */
+static int
+sp_answer_owed_unsent(proxy_fd_ent_t *pfe, uint32_t held, uint32_t *before)
+{
+  uint32_t fwd = atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed);
+
+  *before = fwd > held ? fwd - held : 0;
+  if (*before > atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed))
+    return 1;
+  return sp_client_tx_queued(pfe);
+}
+
 /* A request decided while an earlier request's answer is still owed ends the
  * connection without writing into that answer: the request (and whatever of
  * it is buffered) is dropped, the requests framed past `fwd` were never
@@ -17073,7 +17086,8 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                                !l7_policy_on((proxy_map_ent_t *)pfe->head))) {
                 uint32_t rt_before;
 
-                if (sp_answer_owed_before(pfe, &rt_before)) {
+                if (sp_answer_owed_unsent(pfe, pfe->buf_reqs_done ? pfe->buf_reqs_done :
+                                          !pfe->creq_blk.open, &rt_before)) {
                   int end_now;
 
                   atomic_store_explicit(&pfe->cresp_forwarded, rt_before,

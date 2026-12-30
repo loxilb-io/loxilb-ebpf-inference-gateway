@@ -5533,9 +5533,8 @@ h2_have_tepval:
         return 0;
       }
     } else {
-      static int rr_counter = 0;
-      int counter_val = __atomic_fetch_add(&rr_counter, 1, __ATOMIC_RELAXED);
-      ep_idx = (counter_val % tepval->n_eps);
+      /* The rule's own turn or weights, among the endpoints in service. */
+      ep_idx = sp_mcp_request_select(tepval, pfe);
     }
   }
   /* A route's pick is healthy and its own; any other is checked here. */

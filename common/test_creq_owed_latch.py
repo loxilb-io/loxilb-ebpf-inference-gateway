@@ -49,6 +49,10 @@ head_refuse = func("static int\nsp_h1_head_refuse(") if has_head else ""
 # only once the framer has seen it end, where the tree has it.
 has_owed_before = "static int\nsp_answer_owed_before(" in source
 owed_before = func("static int\nsp_answer_owed_before(") if has_owed_before else ""
+# With the requests of its buffer that were not sent left out, where the tree
+# has it: the head refusal asks that one then, and the other is not built.
+if "static int\nsp_answer_owed_unsent(" in source:
+    owed_before = func("static int\nsp_answer_owed_unsent(")
 start = source.index("int\nhandle_client_data(")
 start = source.index("  if (!pfe->odir && pfe->ai_gw_denied)", start)
 guard = source[start:source.index("\n\n", start)]
@@ -90,6 +94,7 @@ typedef struct {
   uint8_t http_pipelined, http_first_chunked;
   size_t http_first_content_length;
   struct { uint8_t open; } creq_blk;   /* the framer: a request begun and not ended */
+  uint32_t buf_reqs_done;        /* requests of this buffer the parser completed, none sent */
 } proxy_fd_ent_t;
 static inline void sp_hdr_disarm(void *c) { ((struct { int armed; } *)c)->armed = 0; }
 #define RID_FWD_TAKEN     0x01
@@ -268,6 +273,21 @@ int main(void) {
   assert(sp_h1_head_refuse(&h7, "duplicate_host") == -1);
   assert(writes == 1 && shut_rdwr == 1);
   puts("ok H7 nothing framed, framer between requests: not owed, the 400");
+  /* H8: a whole request and the refused head in one buffer, the answers
+   * before them all in: the whole one was not sent, so nothing is owed. H9:
+   * the same with an answer owed: the count is left at the requests sent. */
+  proxy_fd_ent_t h8 = { .fd = 81, .buf_reqs_done = 1 };
+  atomic_store(&h8.cresp_forwarded, 3); atomic_store(&h8.cresp_completed, 1);
+  reset(); hold = 0;
+  assert(sp_h1_head_refuse(&h8, "duplicate_host") == -1);
+  assert(writes == 1 && shut_rdwr == 1);
+  puts("ok H8 head refused behind a request of its buffer, nothing owed: the 400");
+  proxy_fd_ent_t h9 = { .fd = 82, .buf_reqs_done = 1 };
+  atomic_store(&h9.cresp_forwarded, 4); atomic_store(&h9.cresp_completed, 1);
+  reset(); hold = 0;
+  assert(sp_h1_head_refuse(&h9, "duplicate_host") == -1);
+  assert(writes == 0 && h9.ai_gw_denied == 1 && atomic_load(&h9.cresp_forwarded) == 2u);
+  puts("ok H9 the same with an answer owed: nothing written, the count at the requests sent");
 #endif
   /* a backend leg is never gated by the flag */
   proxy_fd_ent_t b = { .fd = 73, .odir = 1, .ai_gw_denied = 1 };

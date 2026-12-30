@@ -789,10 +789,10 @@ owed_rows = r'''
 #define proxy_fd_ent_t struct owed_conn
 #define shutdown(fd, how) ((void)(shut = 1))
 struct owed_conn { int fd, l7_hdr; size_t rcv_off; void *head; _Atomic uint32_t cresp_forwarded;
-  uint32_t held_end_upto; _Atomic uint8_t held_end; };
+  uint32_t held_end_upto; _Atomic uint8_t held_end; uint32_t buf_reqs_done; struct { uint8_t open; } creq_blk; };
 static int moves, owed, out_already, l7, mcp, shut;
 static int sp_route_keepalive_moves(proxy_fd_ent_t *c, proxy_map_ent_t *n) { (void)c; (void)n; return moves; }
-static int sp_answer_owed_before(proxy_fd_ent_t *c, uint32_t *before) { (void)c; *before = 1; return owed; }
+static int sp_answer_owed_unsent(proxy_fd_ent_t *c, uint32_t held, uint32_t *before) { *before = c->cresp_forwarded - held; return owed; }
 static int sp_pool_held_end_due(proxy_fd_ent_t *c) { (void)c; return out_already; }
 static int l7_policy_on(proxy_map_ent_t *n) { (void)n; return l7; }
 static int sp_mcp_enabled(proxy_fd_ent_t *c) { (void)c; return mcp; }
