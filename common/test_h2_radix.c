@@ -261,7 +261,8 @@ off_unchanged(void)
   }
   CHECK(ep[1] == (ep[0] + 1) % 3 && ep[2] == (ep[0] + 2) % 3,
         "off: the round robin's order (%d %d %d)", ep[0], ep[1], ep[2]);
-  CHECK(cb_calls == c0, "off: no eligibility read (breaker calls %d)", cb_calls - c0);
+  CHECK(cb_calls == c0 + 3 * 3, "off: the round robin's own look at each of 3 endpoints, no other (breaker calls %d)",
+        cb_calls - c0);
   for (int i = 0; i < 3; i++)
     if (ep[i] >= 0)
       answer(be[i], id[i], "200");
