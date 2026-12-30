@@ -1381,6 +1381,41 @@ sp_resp_strip_refusal_mark(proxy_fd_ent_t *client, uint8_t *buf, size_t buflen)
   }
 }
 
+/* X-Api-Key removed from the head of every request after the first in
+ * buf[0, *len), which begins at a request's first byte. The first head is
+ * ai_strip_upstream_api_key's. It is the rule's declaration that removes the
+ * header, so no request's verdict is needed. Only the bytes from a request's
+ * start to its blank line are looked at, never a body; a last head that is
+ * not whole stays as it is. The heads are taken from the last: a removal
+ * moves only the bytes after it. -1: the requests cannot all be found
+ * (sp_fwd_for_starts), and the bytes must not be relayed. */
+static int
+sp_strip_key_later_heads(proxy_fd_ent_t *pfe, uint8_t *buf, size_t *len)
+{
+  const proxy_epval_t *pool = pfe->epv ? (proxy_epval_t *)pfe->epv : sp_pool_first(pfe->head);
+  size_t starts[SP_FWD_FOR_MAX_REQS];
+  int n;
+
+  if (!pool || !ai_security_should_strip_api_key(pool->apikey_auth))
+    return 0;
+  n = sp_fwd_for_starts(buf, *len, starts, SP_FWD_FOR_MAX_REQS);
+  if (n < 0) {
+    log_debug("[KEY_STRIP] fd=%d the request heads cannot all be found: "
+              "nothing relayed, closing", pfe->fd);
+    return -1;
+  }
+  while (--n > 0) {
+    size_t off = starts[n], mlen;
+
+    while (off < *len && (buf[off] == '\r' || buf[off] == '\n'))
+      off++;     /* empty lines ahead of a request */
+    mlen = *len - off;
+    (void)l7h1_strip_header(buf + off, &mlen, "X-Api-Key");
+    *len = off + mlen;
+  }
+  return 0;
+}
+
 /*
  * ai_strip_upstream_api_key — remove the caller's X-Api-Key from a request on
  * its way to the backend. Returns the (possibly shrunk) buffer length.
@@ -14959,6 +14994,15 @@ pd_setup_and_forward(int fd, proxy_fd_ent_t *pfe,
 
     /* Drop the tenant credential before it leaves the gateway. Runs after the
      * header policy so an operator-configured rule cannot re-add it. */
+    if (pfe->http_pipelined) {
+      size_t key_len = pfe->rcv_off;
+
+      if (sp_strip_key_later_heads(pfe, pfe->rcvbuf, &key_len) < 0) {
+        sp_client_refused_close(pfe);
+        return SP_FWD_RESTART;
+      }
+      pfe->rcv_off = key_len;
+    }
     pfe->rcv_off = ai_strip_upstream_api_key(pfe, pfe->rcvbuf, pfe->rcv_off,
                                              SP_SOCK_MSG_LEN, 1);
     pfe->rcv_off = sp_llmd_forward_headers(pfe, pfe->rcvbuf, pfe->rcv_off,
@@ -17494,6 +17538,15 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
        * looks like a header), and a backend's bytes are never a request.
        * Nothing is injected: no gate admitted this read. */
       if (!pfe->odir && pfe->creq_blk.hdr_block) {
+        if (pfe->creq_blk.rd_msgs > 1) {
+          size_t key_len = (size_t)rc;
+
+          if (sp_strip_key_later_heads(pfe, pfe->rcvbuf, &key_len) < 0) {
+            sp_client_refused_close(pfe);
+            return -1;
+          }
+          rc = (ssize_t)key_len;
+        }
         rc = (ssize_t)ai_strip_upstream_api_key(pfe, pfe->rcvbuf, (size_t)rc,
                                                 SP_SOCK_MSG_LEN, 0);
         rc = (ssize_t)sp_llmd_forward_headers(pfe, pfe->rcvbuf, (size_t)rc,
