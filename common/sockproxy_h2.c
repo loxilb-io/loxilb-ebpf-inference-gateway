@@ -5025,6 +5025,7 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       .host = stream->authority,
       .path = stream->path[0] ? stream->path : "/",
     };
+    _Static_assert(sizeof(stream->x_api_key_raw) == AI_GW_API_KEY_CAP, "key capture size");
     ai_gw_req_ctx_t adm_req = {
       .api_key = stream->x_api_key_raw,
       .bearer = stream->bearer_raw,

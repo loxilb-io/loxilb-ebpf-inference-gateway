@@ -1759,7 +1759,7 @@ struct proxy_fd_ent {
   uint8_t  auth_src;                  // AI_GW_AUTH_SRC_*: what decided tenant_id. Per request, with the
                                       // identity above
   // Upstream hygiene, stamped by the admission gate per request:
-  uint8_t  auth_strip_authz;          // 1 = strip Authorization before dispatch (JWT arm decided, no passthrough)
+  uint8_t  auth_strip_authz;          // 1 = strip Authorization before dispatch (it carried the credential that decided, no passthrough)
   uint8_t  auth_fwd_identity;         // 1 = inject X-Auth-Tenant/X-Auth-User upstream (verified values)
   uint8_t  auth_jwt_capable;          // 1 = rule mode consults the JWT arm (3/4): always strip client X-Auth-*
   uint8_t  auth_netid_fwd;            // 1 = the binding that matched this request's source forwards identity:
@@ -2006,6 +2006,10 @@ struct proxy_fd_ent {
                                       // request framer saw the current request begin (read before
                                       // the current one is counted). The next request's message
                                       // begin forgets resp_request_id only when this is 0.
+  uint8_t  refused_unbegun;           // 1 = the framer's refusal ended the connection before the
+                                      // routing parser began the refused request: the ID and
+                                      // identity here are the request's before it
+                                      // (proxy_record_local_deny)
   uint8_t  rid_fwd;                   // What resp_request_id is worth to the answer written for a
                                       // backend leg that went away (RID_FWD_* and
                                       // proxy_answer_forwarded_request_id, sockproxy_http.c):

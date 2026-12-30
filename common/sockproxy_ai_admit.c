@@ -849,6 +849,24 @@ ai_gw_admit_decide(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res)
   int jwt_arm = (req->auth_mode == 3) ||
                 (req->auth_mode == 4 && api_key[0] == '\0');
 
+  /* An X-Api-Key value the gateway keeps, non-empty and under 256 bytes,
+   * decides alone and its refusal is final; otherwise the Bearer value is
+   * the key: an OpenAI-compatible client is given a base URL and a key and
+   * sends the key that way. The test of presence is mode 4's. The Bearer
+   * value is not tried after a kept X-Api-Key, and one that is not kept
+   * can be no key, so one request is one guess. A Bearer value is
+   * held to the size an X-Api-Key value is captured at, so the two forms
+   * accept the same keys; a longer one, and one dropped for its size, is no
+   * key and is refused without asking the store. Mode 4 is not on this
+   * path with a Bearer value: with no X-Api-Key its Bearer arm decides. */
+  const char *key = api_key;
+  int key_from_bearer = 0;
+  if (!jwt_arm && api_key[0] == '\0' && bearer[0] != '\0' &&
+      strlen(bearer) < AI_GW_API_KEY_CAP) {
+    key = bearer;
+    key_from_bearer = 1;
+  }
+
   ai_gw_decision_t key_dec = {0};
   int ai_rc;
   if (jwt_arm) {
@@ -857,7 +875,11 @@ ai_gw_admit_decide(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res)
                                    (char *)jwt_profile, bearer_flags,
                                    &key_dec);
   } else {
-    ai_rc = llb_ai_validate_key((char *)api_key, (char *)model, &key_dec);
+    ai_rc = llb_ai_validate_key((char *)key, (char *)model, &key_dec);
+    /* The gateway consumed the Authorization value as its own credential:
+     * it does not go on to a backend, as X-Api-Key does not. */
+    if (ai_rc == 0 && key_from_bearer)
+      key_dec.auth_flags |= AI_GW_AUTHF_STRIP_AUTHZ;
   }
   if (ai_rc != 0) {
     /* The Go arm names its refusal (invalid_token/token_expired/…); fall
@@ -884,7 +906,7 @@ ai_gw_admit_decide(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res)
     } else {
       set_deny(res, AI_GW_STAGE_AUTH, 401, 0, 0, deny_code,
                jwt_arm ? "Missing or invalid bearer token"
-                       : "Missing or invalid X-Api-Key header");
+                       : "Missing or invalid API key (X-Api-Key, or Authorization: Bearer)");
     }
     return -1;
   }

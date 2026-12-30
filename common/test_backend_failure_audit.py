@@ -43,7 +43,7 @@ typedef struct {
  char resp_request_id[300];
  /* what the snapshot is worth to an answer (RID_FWD_*), and whether an
   * earlier answer was owed when the request that began last began */
- unsigned char rid_fwd, rid_prev_owed, resp_kernel;
+ unsigned char rid_fwd, rid_prev_owed, resp_kernel, refused_unbegun;
  struct { char model[32]; } prefix_key;
  /* the request's correlation capture (sp_corr_cap_t's record): the cases
   * below write the ID of the request it belongs to into trace_id */

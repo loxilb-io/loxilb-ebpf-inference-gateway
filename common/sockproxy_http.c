@@ -590,6 +590,14 @@ proxy_record_local_deny(proxy_fd_ent_t *pfe, int stage, int status,
   if (!pfe || pfe->odir != 0 || !pfe->ai_gw_mode)
     return;
   proxy_pfe_svc_ident(pfe, svc_ident, sizeof(svc_ident));
+  if (pfe->refused_unbegun) {
+    /* Only the connection is known. The request before this one is still
+     * settled by the fields, so they are left as they are. */
+    ai_gw_record_local_deny(stage, "", notify_worker_id(), svc_ident, "", "",
+                            "", "", status, code, pfe->l7_peer_ip, "", 0, 0,
+                            "", 0, 0, "", NULL);
+    return;
+  }
   ai_gw_record_local_deny(stage, proxy_request_id(pfe), notify_worker_id(),
                           svc_ident, proxy_refused_model(pfe),
                           pfe->tenant_id, pfe->auth_key_id,
@@ -1447,13 +1455,13 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
    * so a client-supplied copy is a spoof whether or not this request's
    * profile forwards identity — stripped ALWAYS on JWT-capable rules.
    *
-   * Authorization is stripped only when the JWT arm decided this request
-   * and the profile did not opt into passthrough (the gate stamped
-   * auth_strip_authz from the profile's switches): the gateway consumed
-   * that credential, and replaying an access token to a backend hands
-   * every backend operator a bearer credential they never needed. On the
-   * API-key arm (including mode 4 with a key present) Authorization rides
-   * through untouched, exactly as it does today on mode 1 services.
+   * Authorization is stripped, on any mode, only when its value decided
+   * this request (the gate stamped auth_strip_authz): as the API key of a
+   * request with no X-Api-Key value kept, or as a JWT whose profile did not
+   * opt into passthrough. The gateway consumed that credential, and
+   * replaying it to a backend hands every backend operator a bearer
+   * credential they never needed. When X-Api-Key decided (mode 1, or mode 4 with a key present)
+   * Authorization rides through untouched.
    *
    * Injection (forward_identity) mirrors the inject_forwarded_headers
    * chunked guard: a strip only shifts body bytes earlier, an insertion
@@ -1462,11 +1470,9 @@ ai_strip_upstream_api_key(proxy_fd_ent_t *pfe, uint8_t *buf, size_t buflen,
     if (!l7h1_strip_header(buf, &cur, "X-Auth-Tenant") ||
         !l7h1_strip_header(buf, &cur, "X-Auth-User"))
       return buflen;
-    if (pfe->auth_strip_authz) {
-      if (!l7h1_strip_header(buf, &cur, "Authorization"))
-        return buflen;
-    }
   }
+  if (pfe->auth_strip_authz && !l7h1_strip_header(buf, &cur, "Authorization"))
+    return buflen;
   /* One injection, whichever arm asked for it: the JWT profile of the
    * deciding token, or the binding that matched this request's source on a
    * service that forwards identity. The values are the gate's. */
@@ -12093,6 +12099,7 @@ sp_h1_admit_req_from_headers(const proxy_fd_ent_t *pfe,
   route->path = pfe->http_path_ok ? pfe->request_path : "/";
   req->default_tokens_of = sp_resv_default_tokens_of;
   req->default_tokens_arg = route;
+  _Static_assert(sizeof(pfe->x_api_key_raw) == AI_GW_API_KEY_CAP, "key capture size");
   req->api_key = pfe->x_api_key_raw;
   req->bearer = pfe->bearer_raw;
   req->bearer_oversize = pfe->bearer_oversize;
@@ -12502,11 +12509,19 @@ int sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node);
 
 /* Whether a read carrying more than one request is refused on this listener:
  * one with an L7 policy, or, before a protocol switch, one whose rules route
- * each request by its host, path or model. */
+ * each request by its host, path or model, or one that declares api_key_auth.
+ * The credential headers are stripped from one head, by the verdict on one
+ * request (ai_strip_upstream_api_key), so each request must have its own
+ * read. The first rule's declaration is the listener's: with a second rule
+ * the listener routes by request. */
 static int
 sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
 {
-  return l7_policy_on(node) || (!h1_switched && sp_listener_routes_by_request(node));
+  const proxy_epval_t *pool0 = sp_pool_first(node);
+
+  return l7_policy_on(node) ||
+         (!h1_switched && (sp_listener_routes_by_request(node) ||
+                           (pool0 && ai_security_should_strip_api_key(pool0->apikey_auth))));
 }
 
 /* A request head the gateway does not read as sent (a header name longer
@@ -15644,6 +15659,22 @@ sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
   return -1;
 }
 
+/* Whether a read is refused for carrying more than one request only because
+ * its prefill/decode rule declares api_key_auth: the prefill/decode path has
+ * its own answer to it. A listener refused for another reason
+ * (sp_multi_read_refused) keeps the framing 400. */
+static int
+sp_pd_multi_read(const proxy_fd_ent_t *pfe)
+{
+  const proxy_map_ent_t *node = pfe->head;
+  const proxy_epval_t *pool0 = sp_pool_first(node);
+  const creq_block_t *blk = &pfe->creq_blk;
+
+  return pool0 && pool0->pd_disagg_enabled &&
+         ka_read_multi(blk->rd_msgs, blk->at_start) &&
+         !l7_policy_on(node) && !sp_listener_routes_by_request(node);
+}
+
 /* A client read the request framer refused (creq_framing_verdict), acted on
  * before any byte of it is relayed. Returns -1 when the connection is torn
  * down, 1 when it is kept for an answer it is still owed.
@@ -15655,7 +15686,8 @@ sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
  * the read began) and nothing more is read from the client (ai_gw_denied):
  * the connection is held until the owed answer is out where the hold applies,
  * and closed at once elsewhere, cutting that answer. With
- * nothing owed the client gets the 400 and the close. `fwd_before` is the
+ * nothing owed the client gets the 400 and the close (1 while a
+ * prefill/decode rule's answer is still going out). `fwd_before` is the
  * count of requests framed before the read. */
 static int
 sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
@@ -15702,10 +15734,27 @@ sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
    * as a begin with nothing owed forgets it, so this refusal is not recorded
    * under it. Nothing is owed here (the owed case returned above), and the
    * framer began this request at its first byte, whatever that byte was, so
-   * rid_prev_owed is this request's. */
+   * rid_prev_owed is this request's - or, in a read with a second one, that
+   * one's, and the ID stays. The tenant, key and user stay in either case.
+   * So the record of a request the routing parser has not begun (it stands
+   * between two requests, and no body streams past it) names nobody. */
+  pfe->refused_unbegun = pfe->parsed_off == 0 && pfe->stream_body_remaining == 0 &&
+                         pfe->parser.finish != HTTP_FINISH_UNSAFE;
   proxy_request_id_request_begin(pfe);
   if (sp_mcp_enabled(pfe))
     return sp_mcp_h1_refuse(pfe, 400);
+  if (sp_pd_multi_read(pfe)) {
+    /* The routing parser has not seen the second request: say so, with no
+     * body of the first left to drain, for the answer to be the same. */
+    pfe->http_pipelined = 1;
+    pfe->http_first_content_length = 0;
+    pfe->http_first_chunked = 0;
+    (void)pd_check_request_body(pfe);
+    if (pfe->pd_reply.active)
+      return 1; /* still going out; its sender closes the connection */
+    sp_client_refused_close(pfe);
+    return -1;
+  }
   proxy_note_local_refusal(pfe, 400);
   proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
   sp_raw_refusal_write(pfe, smuggle_400, sizeof(smuggle_400) - 1,
@@ -16056,10 +16105,11 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
             goto burst_break;
           return -1;
         }
-        /* On a listener with an L7 policy, or one whose rules route each
-         * request by its host, path or model, a read carrying more than one
-         * request is refused the same way: the parse phase would route and
-         * decide it by its last request. */
+        /* On a listener with an L7 policy, one whose rules route each
+         * request by its host, path or model, or one that declares
+         * api_key_auth, a read carrying more than one request is refused the
+         * same way: the parse phase would route and decide it by its last
+         * request. */
         if (pfe->head && ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start) &&
             sp_multi_read_refused((proxy_map_ent_t *)pfe->head, h1_switched)) {
           if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)

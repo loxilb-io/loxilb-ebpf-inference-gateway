@@ -640,6 +640,7 @@ check_local_answers:
 check_creq_refuse_order:
 	python3 check_creq_refuse_order.py --self-test
 	CC="$(CC)" python3 test_creq_owed_latch.py
+	CC="$(CC)" python3 test_multi_read_refusal.py
 	$(MAKE) test_pfec
 
 # A refusal that ends the client's connection latches it: no later read of

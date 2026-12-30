@@ -78,11 +78,11 @@ ai_security_h2_upstream_hygiene(const nghttp2_nv *input, size_t input_len,
         strncasecmp((const char *)nv->name, "x-auth-",
                     sizeof("x-auth-") - 1) == 0)
       continue;
-    /* Authorization is stripped only when the JWT arm decided this request
-     * and the profile did not opt into passthrough: the gateway consumed
-     * that credential, and replaying an access token hands every backend
+    /* Authorization is stripped only when its value decided this request, as
+     * an API key or as a JWT whose profile did not opt into passthrough: the
+     * gateway consumed that credential, and replaying it hands every backend
      * operator a bearer credential they never needed. */
-    if (jwt_capable && strip_authz &&
+    if (strip_authz &&
         nv_name_is(nv, "authorization", sizeof("authorization") - 1))
       continue;
     if (written >= output_cap)
