@@ -95,6 +95,9 @@ int32_t h2fx_submit_req(const char *path, const char *content_type,
                         const char *conv_id, const char *model,
                         const uint8_t *body, size_t len);
 
+/* The X-Api-Key the client sends with each request (NULL: no such header). */
+extern const char *h2fx_api_key;
+
 /* A pool of n_eps endpoints 10.0.9.(i+1):8000+i keyed key, linked to the
  * rule; h2fx_fini unlinks and frees it. */
 proxy_epval_t *h2fx_pool(const char *key, int n_eps);
@@ -127,6 +130,7 @@ typedef struct {
   nghttp2_session *srv;
   int32_t stream;           /* the last stream the backend saw opened */
   int streams;              /* streams opened */
+  int api_keys;             /* of them, those that carried X-Api-Key */
   int end_stream;           /* the last stream's request ended */
   size_t body_len;          /* the last stream's request body */
   uint8_t body[H2FX_BODY_CAP];

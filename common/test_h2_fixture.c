@@ -227,6 +227,8 @@ cl_body_read(nghttp2_session *s, int32_t id, uint8_t *buf, size_t len,
   return (ssize_t)n;
 }
 
+const char *h2fx_api_key;
+
 int32_t
 h2fx_submit_req(const char *path, const char *content_type, const char *conv_id,
                 const char *model, const uint8_t *body, size_t len)
@@ -237,6 +239,7 @@ h2fx_submit_req(const char *path, const char *content_type, const char *conv_id,
     { (uint8_t *)":scheme", (uint8_t *)"http", 7, 4, 0 },
     { (uint8_t *)":authority", (uint8_t *)"all.example", 10, 11, 0 },
     { (uint8_t *)"x-model", (uint8_t *)model, 7, strlen(model), 0 },
+    { NULL, NULL, 0, 0, 0 },
     { NULL, NULL, 0, 0, 0 },
     { NULL, NULL, 0, 0, 0 },
   };
@@ -250,6 +253,9 @@ h2fx_submit_req(const char *path, const char *content_type, const char *conv_id,
   if (conv_id)
     req[nreq++] = (nghttp2_nv){ (uint8_t *)"x-conversation-id", (uint8_t *)conv_id,
                                 17, strlen(conv_id), 0 };
+  if (h2fx_api_key)
+    req[nreq++] = (nghttp2_nv){ (uint8_t *)"x-api-key", (uint8_t *)h2fx_api_key,
+                                9, strlen(h2fx_api_key), 0 };
   if (!len) {
     id = nghttp2_submit_request(h2fx_cl, NULL, req, nreq, NULL, NULL);
   } else {
@@ -338,6 +344,16 @@ be_on_begin_headers(nghttp2_session *s, const nghttp2_frame *f, void *u)
     b->end_stream = 0;
     b->body_len = 0;
   }
+  return 0;
+}
+
+static int
+be_on_header(nghttp2_session *s, const nghttp2_frame *f, const uint8_t *name,
+             size_t nlen, const uint8_t *val, size_t vlen, uint8_t flags, void *u)
+{
+  (void)s; (void)f; (void)val; (void)vlen; (void)flags;
+  if (nlen == 9 && !memcmp(name, "x-api-key", 9))
+    be_of(u)->api_keys++;
   return 0;
 }
 
@@ -466,6 +482,7 @@ proxy_setup_ep_connect(uint32_t epip, uint16_t epport, uint8_t protocol,
   b->fd = p[1];
   nghttp2_session_callbacks_new(&cb);
   nghttp2_session_callbacks_set_on_begin_headers_callback(cb, be_on_begin_headers);
+  nghttp2_session_callbacks_set_on_header_callback(cb, be_on_header);
   nghttp2_session_callbacks_set_on_frame_recv_callback(cb, be_on_frame_recv);
   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, be_on_data);
   assert(nghttp2_session_server_new(&b->srv, cb, b) == 0);

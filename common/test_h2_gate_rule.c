@@ -123,13 +123,23 @@ streams_seen(void)
   return n;
 }
 
+static int
+keys_seen(void)
+{
+  int n = 0;
+
+  for (int i = 0; i < h2fx_n_be; i++)
+    n += h2fx_be[i].api_keys;
+  return n;
+}
+
 int
 main(void)
 {
   proxy_epval_t *plain, *key, *key2, *jwt_a, *jwt_b, *off, *slow, *never, *declared;
   proxy_h2_stream_t *s;
   int32_t id;
-  int before;
+  int before, keys;
 
   h2fx_init();
   h2fx_admit = admit;
@@ -204,7 +214,17 @@ main(void)
   GUARD(key, jwt_a, 1, "gated by a key, routed to a rule that asks for a token: refused");
   GUARD(jwt_a, jwt_b, 1, "gated by one profile, routed to a rule of another: refused");
   GUARD(key, key2, 0, "gated for a rule that asks for the same: served");
+  h2fx_api_key = "abc";
+  keys = keys_seen();
   GUARD(key, plain, 0, "gated by a key, routed to a plain rule: served");
+  s = h2fx_stream(id);
+  CHECK(s && s->resp_strip_api_key == 1, "strip: the key the gate checked is the gateway's on that stream (%d)",
+        s ? s->resp_strip_api_key : -1);
+  CHECK(keys_seen() == keys, "strip: and does not reach the plain rule's backend (%+d)", keys_seen() - keys);
+  keys = keys_seen();
+  (void)stream(plain, plain, NULL, NULL);
+  CHECK(keys_seen() == keys + 1, "strip: one no gate checked does (%+d)", keys_seen() - keys);
+  h2fx_api_key = NULL;
   GUARD(plain, off, 0, "gated for a plain rule, routed to one that declares no key: served");
 
   /* A listener with no AI-gateway rule is gated by its first rule, and its

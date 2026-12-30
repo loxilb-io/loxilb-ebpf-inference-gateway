@@ -5963,9 +5963,12 @@ h2_have_tepval:
   nghttp2_nv *security_headers_nv = NULL;
   int security_headers_built = 0;
   /* The routed rule's: a listener that is not gated by request can hold rules
-   * that differ in whether they declare api_key_auth. */
+   * that differ in whether they declare api_key_auth. A credential the gate
+   * checked for another rule is the gateway's all the same. */
   const proxy_epval_t *strip_pool = by_rule ? tepval : gate_pool;
   uint8_t security_policy = strip_pool ? strip_pool->apikey_auth : 0;
+  if (!security_policy && gate_pool && gate_pool->apikey_auth != 2)
+    security_policy = gate_pool->apikey_auth;
   int hygiene_jwt = stream->ai_admitted && stream->auth_jwt_capable;
   /* The same declaration closes the response direction: see the final
    * response in proxy_h2_backend_on_frame_recv_callback. */
