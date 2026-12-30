@@ -590,6 +590,14 @@ proxy_record_local_deny(proxy_fd_ent_t *pfe, int stage, int status,
   if (!pfe || pfe->odir != 0 || !pfe->ai_gw_mode)
     return;
   proxy_pfe_svc_ident(pfe, svc_ident, sizeof(svc_ident));
+  if (pfe->refused_unbegun) {
+    /* Only the connection is known. The request before this one is still
+     * settled by the fields, so they are left as they are. */
+    ai_gw_record_local_deny(stage, "", notify_worker_id(), svc_ident, "", "",
+                            "", "", status, code, pfe->l7_peer_ip, "", 0, 0,
+                            "", 0, 0, "", NULL);
+    return;
+  }
   ai_gw_record_local_deny(stage, proxy_request_id(pfe), notify_worker_id(),
                           svc_ident, proxy_refused_model(pfe),
                           pfe->tenant_id, pfe->auth_key_id,
@@ -15629,6 +15637,22 @@ sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
   return -1;
 }
 
+/* Whether a read is refused for carrying more than one request only because
+ * its prefill/decode rule declares api_key_auth: the prefill/decode path has
+ * its own answer to it. A listener refused for another reason
+ * (sp_multi_read_refused) keeps the framing 400. */
+static int
+sp_pd_multi_read(const proxy_fd_ent_t *pfe)
+{
+  const proxy_map_ent_t *node = pfe->head;
+  const proxy_epval_t *pool0 = sp_pool_first(node);
+  const creq_block_t *blk = &pfe->creq_blk;
+
+  return pool0 && pool0->pd_disagg_enabled &&
+         ka_read_multi(blk->rd_msgs, blk->at_start) &&
+         !l7_policy_on(node) && !sp_listener_routes_by_request(node);
+}
+
 /* A client read the request framer refused (creq_framing_verdict), acted on
  * before any byte of it is relayed. Returns -1 when the connection is torn
  * down, 1 when it is kept for an answer it is still owed.
@@ -15640,7 +15664,8 @@ sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd)
  * the read began) and nothing more is read from the client (ai_gw_denied):
  * the connection is held until the owed answer is out where the hold applies,
  * and closed at once elsewhere, cutting that answer. With
- * nothing owed the client gets the 400 and the close. `fwd_before` is the
+ * nothing owed the client gets the 400 and the close (1 while a
+ * prefill/decode rule's answer is still going out). `fwd_before` is the
  * count of requests framed before the read. */
 static int
 sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
@@ -15687,10 +15712,27 @@ sp_h1_framing_refuse(proxy_fd_ent_t *pfe, int verdict, enum llhttp_errno err,
    * as a begin with nothing owed forgets it, so this refusal is not recorded
    * under it. Nothing is owed here (the owed case returned above), and the
    * framer began this request at its first byte, whatever that byte was, so
-   * rid_prev_owed is this request's. */
+   * rid_prev_owed is this request's - or, in a read with a second one, that
+   * one's, and the ID stays. The tenant, key and user stay in either case.
+   * So the record of a request the routing parser has not begun (it stands
+   * between two requests, and no body streams past it) names nobody. */
+  pfe->refused_unbegun = pfe->parsed_off == 0 && pfe->stream_body_remaining == 0 &&
+                         pfe->parser.finish != HTTP_FINISH_UNSAFE;
   proxy_request_id_request_begin(pfe);
   if (sp_mcp_enabled(pfe))
     return sp_mcp_h1_refuse(pfe, 400);
+  if (sp_pd_multi_read(pfe)) {
+    /* The routing parser has not seen the second request: say so, with no
+     * body of the first left to drain, for the answer to be the same. */
+    pfe->http_pipelined = 1;
+    pfe->http_first_content_length = 0;
+    pfe->http_first_chunked = 0;
+    (void)pd_check_request_body(pfe);
+    if (pfe->pd_reply.active)
+      return 1; /* still going out; its sender closes the connection */
+    sp_client_refused_close(pfe);
+    return -1;
+  }
   proxy_note_local_refusal(pfe, 400);
   proxy_record_local_deny(pfe, AI_GW_STAGE_FRAMING, 400, "bad_request");
   sp_raw_refusal_write(pfe, smuggle_400, sizeof(smuggle_400) - 1,

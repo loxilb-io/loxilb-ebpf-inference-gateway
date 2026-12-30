@@ -2006,6 +2006,10 @@ struct proxy_fd_ent {
                                       // request framer saw the current request begin (read before
                                       // the current one is counted). The next request's message
                                       // begin forgets resp_request_id only when this is 0.
+  uint8_t  refused_unbegun;           // 1 = the framer's refusal ended the connection before the
+                                      // routing parser began the refused request: the ID and
+                                      // identity here are the request's before it
+                                      // (proxy_record_local_deny)
   uint8_t  rid_fwd;                   // What resp_request_id is worth to the answer written for a
                                       // backend leg that went away (RID_FWD_* and
                                       // proxy_answer_forwarded_request_id, sockproxy_http.c):

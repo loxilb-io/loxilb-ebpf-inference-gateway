@@ -83,6 +83,12 @@ typedef struct {
   uint8_t rid_prev_owed;         /* an earlier answer was owed when the request began */
   uint16_t metric_response_status;
   struct { int armed; } l7_hdr;  /* the header-completion clock */
+  uint8_t refused_unbegun;       /* the record names nobody (test_multi_read_refusal.py) */
+  size_t stream_body_remaining;
+  struct { int finish; } parser;
+  struct { int active; } pd_reply;
+  uint8_t http_pipelined, http_first_chunked;
+  size_t http_first_content_length;
   struct { uint8_t open; } creq_blk;   /* the framer: a request begun and not ended */
 } proxy_fd_ent_t;
 static inline void sp_hdr_disarm(void *c) { ((struct { int armed; } *)c)->armed = 0; }
@@ -95,6 +101,10 @@ static int hold;
 static int shutdown(int fd, int how) { (void)fd; assert(how == SHUT_RDWR); shut_rdwr++; return 0; }
 /* As the production hold: bytes left in the buffer are a residue, never held. */
 static int sp_client_eof_keep(proxy_fd_ent_t *pfe) { return hold && pfe->rcv_off == 0; }
+#define HTTP_FINISH_UNSAFE 2
+/* No prefill/decode rule here: its answer is test_multi_read_refusal.py's. */
+static int sp_pd_multi_read(proxy_fd_ent_t *pfe) { (void)pfe; return 0; }
+static int pd_check_request_body(proxy_fd_ent_t *pfe) { (void)pfe; return -1; }
 static int sp_mcp_enabled(proxy_fd_ent_t *pfe) { (void)pfe; return 0; }
 static int sp_mcp_h1_refuse(proxy_fd_ent_t *pfe, int s) { (void)pfe; (void)s; mcp++; return -1; }
 static int proxy_note_local_refusal(proxy_fd_ent_t *pfe, uint16_t s) { (void)pfe; (void)s; notes++; return 1; }
