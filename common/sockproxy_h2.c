@@ -4911,6 +4911,28 @@ h2_radix_gather(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream, proxy_epval_t *p
   in->decided = &stream->radix_decided;
 }
 
+/* The slot of a leg that can make room for another: one with no stream in
+ * flight, a leg that can take no new stream first. -1 when every leg carries
+ * a stream. An answer still queued for the client is on the client stream. */
+static int
+h2_idle_slot(const proxy_map_ent_t *ent, const proxy_fd_ent_t *pfe)
+{
+  int idle = -1;
+
+  for (int i = 0; i < MAX_PROXY_EP; i++) {
+    const proxy_fd_ent_t *leg = pfe->rfd_ent[i];
+    const backend_h2_session_t *bs = leg ? leg->backend_h2_session : NULL;
+
+    if (!bs || bs->stream_map)
+      continue;
+    if (bs->leg_ended || sp_pool_is_unlinked(leg->epv) || proxy_leg_tls_stale(ent, leg))
+      return i;
+    if (idle < 0)
+      idle = i;
+  }
+  return idle;
+}
+
 int
 proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
 {
@@ -5653,7 +5675,8 @@ h2_have_tepval:
    * index-keyed cache hands pool B's stream the connection dialed for
    * pool A. rfd[]/rfd_ent[] therefore hold SLOTS: reuse requires the
    * registered backend pfe to match BOTH the pool (epv) and the
-   * pool-relative endpoint index; a miss allocates the first free slot. */
+   * pool-relative endpoint index; a miss allocates the first free slot, or
+   * with none free the slot of an idle leg (h2_idle_slot). */
   int bridge_h1=ent_pool0 && ent_pool0->mcp_stateless && ent->val.backend_protocol_cap==0;
   int slot = -1;
   for (int i = 0; i < pfe->n_rfd && i < MAX_PROXY_EP; i++) {
@@ -5679,6 +5702,8 @@ h2_have_tepval:
         break;
       }
     }
+    if (slot < 0)
+      slot = h2_idle_slot(ent, pfe);
     if (slot < 0) {
       log_error("[HTTP/2] stream %d: no free backend slot (all %d in use)",
                 stream->stream_id, MAX_PROXY_EP);
@@ -5790,9 +5815,25 @@ h2_have_tepval:
                              "no healthy backend endpoint accepted the connection");
       }
       
-      return -1;
+      return 0;   /* answered: not forwarded again */
     }
     
+    /* The idle leg makes room now that the new connection is there: its own
+     * teardown runs in this call, on the worker both are pinned to, and takes
+     * it off the slot. Were it still there, this stream would go out on it. */
+    if (pfe->rfd_ent[slot]) {
+      proxy_notify_delete_fd(pfe->rfd[slot], 0);
+      ERR_clear_error();   /* its TLS close leaves nothing for the client's next write */
+      if (pfe->rfd_ent[slot]) {
+        log_error("[HTTP/2] stream %d: idle backend leg fd=%d did not end",
+                  stream->stream_id, pfe->rfd[slot]);
+        if (backend_ssl) SSL_free(backend_ssl);
+        close(backend_fd);
+        nghttp2_submit_rst_stream(pfe->h2_session->session, NGHTTP2_FLAG_NONE,
+                                  stream->stream_id, NGHTTP2_REFUSED_STREAM);
+        return -1;
+      }
+    }
     pfe->rfd[slot] = backend_fd;
     pfe->n_rfd = (slot + 1 > pfe->n_rfd) ? slot + 1 : pfe->n_rfd;
 

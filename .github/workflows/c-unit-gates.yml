@@ -209,6 +209,9 @@ jobs:
       - name: An HTTP/2 stream is checked, counted and limited by its own rule on a listener with more than one (ASan + UBSan + LeakSanitizer)
         run: make -C common test_h2gaterule
 
+      - name: An HTTP/2 client connection reaches more backend connections over its life than it has slots (ASan + UBSan + LeakSanitizer)
+        run: make -C common test_h2slots
+
       - name: An HTTP/2 stream goes to an endpoint by its rule's weights, and each rule has a turn of its own (ASan + UBSan + LeakSanitizer)
         run: make -C common test_h2weights
 
