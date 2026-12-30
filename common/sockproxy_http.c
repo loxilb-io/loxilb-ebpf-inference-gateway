@@ -12546,11 +12546,11 @@ int sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node);
 
 /* Whether a read carrying more than one request is refused on this listener:
  * one with an L7 policy, or, before a protocol switch, one whose rules route
- * each request by its host, path or model, or one that declares api_key_auth.
- * The credential headers are stripped from one head, by the verdict on one
- * request (ai_strip_upstream_api_key), so each request must have its own
- * read. The first rule's declaration is the listener's: with a second rule
- * the listener routes by request. */
+ * each request by its host, path or model, or a prefill/decode rule that
+ * declares api_key_auth (sp_pd_multi_read). On any other rule each request
+ * of the read is checked on its own before the read is forwarded. The first
+ * rule's declaration is the listener's: with a second rule the listener
+ * routes by request. */
 static int
 sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
 {
@@ -12558,7 +12558,8 @@ sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
 
   return l7_policy_on(node) ||
          (!h1_switched && (sp_listener_routes_by_request(node) ||
-                           (pool0 && ai_security_should_strip_api_key(pool0->apikey_auth))));
+                           (pool0 && pool0->pd_disagg_enabled &&
+                            ai_security_should_strip_api_key(pool0->apikey_auth))));
 }
 
 /* A request head the gateway does not read as sent (a header name longer
@@ -16154,10 +16155,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           return -1;
         }
         /* On a listener with an L7 policy, one whose rules route each
-         * request by its host, path or model, or one that declares
-         * api_key_auth, a read carrying more than one request is refused the
-         * same way: the parse phase would route and decide it by its last
-         * request. */
+         * request by its host, path or model, or a prefill/decode one that
+         * declares api_key_auth, a read carrying more than one request is
+         * refused the same way: the parse phase would route and decide it by
+         * its last request. */
         if (pfe->head && ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start) &&
             sp_multi_read_refused((proxy_map_ent_t *)pfe->head, h1_switched)) {
           if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)

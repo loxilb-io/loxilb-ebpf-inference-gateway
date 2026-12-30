@@ -15,8 +15,9 @@ connection struct; the client is one end of a socket pair. Rows:
   settle  the refusal changes nothing the earlier request is still settled by.
   pd      a read with more than one request on a prefill/decode rule that
           declares api_key_auth gets the answer pd_check_request_body gives
-          the same client, and nothing is relayed; any other rule that
-          declares it gets bad_request.
+          the same client, and nothing is relayed; a listener that routes
+          by request gets bad_request. Any other rule that declares it does
+          not refuse the read here (test_multi_read_served.c).
 """
 import os
 from pathlib import Path
@@ -274,7 +275,7 @@ int main(void)
 
   log_set_quiet(1);
   context.ns = &context;
-  rule(1, 0, 0, 0);
+  rule(1, 0, 1, 0);
   p = conn(); served(p); r = client_read(p, R2 R1); finish(p);
   row(r == -1 && early("bad_request") && names_nobody(), "record: a served request, then two requests in one read: the 400 names nobody");
   p = conn(); served(p); r = client_read(p, "\x01\x02 / HTTP/1.1\r\n\r\n"); finish(p);
@@ -294,10 +295,10 @@ int main(void)
         k ? "settle: after the refusal of one that cannot be parsed, the same" :
             "settle: after the refused read the earlier request's completion carries its own tenant, key and user");
   }
-  rule(1, 0, 0, 1);
+  rule(1, 0, 1, 1);
   p = conn(); served(p); r = client_read(p, R2 R1); finish(p);
   row(r == -1 && names_nobody(), "record: the same on an MCP rule: the refusal names nobody");
-  rule(1, 0, 0, 0);
+  rule(1, 0, 1, 0);
   p = conn(); r = client_read(p, R1 R2); finish(p);
   row(r == -1 && early("bad_request") && names_nobody(), "record: two requests in a connection's first read: the 400 names nobody");
   /* The routing parser has begun request 2: ID and identity are its own. */
@@ -351,7 +352,11 @@ int main(void)
     char what[96];
     rule(policy, 0, 0, 0);
     p = conn(); r = client_read(p, R1 R2); finish(p);
-    snprintf(what, sizeof(what), "pd: not a prefill/decode rule, api_key_auth mode %d: bad_request", policy);
+    snprintf(what, sizeof(what), "pd: not a prefill/decode rule, api_key_auth mode %d: left to the parse phase", policy);
+    row(r == 0 && !got[0] && !denies, what);
+    rule(policy, 0, 1, 0);
+    p = conn(); r = client_read(p, R1 R2); finish(p);
+    snprintf(what, sizeof(what), "pd: the same on a listener that routes by request, mode %d: bad_request", policy);
     row(r == -1 && early("bad_request"), what);
   }
   sp_pd_refusal_tick();

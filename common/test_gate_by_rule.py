@@ -35,9 +35,10 @@ request is routed to its own rule; these rows hold that the rest follows it:
   llmd     the class and the tenant are forwarded (fc_llmd_headers) for a
            request whose own rule has the option on, not for one that follows
            such a request on the connection to another rule.
-  multi    a read carrying more than one request is refused on a listener that
-           declares api_key_auth: the header strip acts on one head. The
-           bundled llhttp frames the reads; one request a read is not refused.
+  multi    a read carrying more than one request is not refused for its rule's
+           api_key_auth: each request is checked on its own. It is on a
+           prefill/decode rule that declares it, and on a listener that
+           routes by request. The bundled llhttp frames the reads.
   capture  which X-Api-Key values are kept: non-empty, under 256 bytes.
   static   what the guard rests on, read from the source: a request is
            complete at one place, every gate site resolves the request's
@@ -202,7 +203,7 @@ int main(void)
 multi_rows = r'''
 #include "sockproxy_creq_block.h"
 #include "sockproxy_ka_leg.h"
-static int l7_on, routes;
+static int l7_on, routes, pd;
 static int l7_policy_on(const proxy_map_ent_t *n) { (void)n; return l7_on; }
 static int sp_listener_routes_by_request(const proxy_map_ent_t *n) { (void)n; return routes; }
 /* MULTI */
@@ -225,6 +226,7 @@ static int refused(int policy, int switched, const char *const *reads, int n)
   llhttp_init(&p, HTTP_REQUEST, &s); p.data = &b;
   creq_block_reset(&b);
   memset(&first_pool, 0, sizeof(first_pool)); first_pool.apikey_auth = (uint8_t)policy;
+  first_pool.pd_disagg_enabled = (uint8_t)pd;
   for (int i = 0; i < n; i++) {
     if (r) return -1;
     creq_block_read_begin(&b);
@@ -237,14 +239,14 @@ static int refused(int policy, int switched, const char *const *reads, int n)
 #define READS(...) (const char *const[]){ __VA_ARGS__ }, (int)(sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *))
 int main(void)
 {
-  row(refused(1, 0, READS(R1 R2)) == 1, "multi: required, one rule that takes every request: two requests in one read: refused");
-  row(refused(2, 0, READS(R1 R2)) == 1, "multi: disabled: refused");
-  row(refused(3, 0, READS(R1 R2)) == 1, "multi: jwt: refused");
-  row(refused(4, 0, READS(R1 R2)) == 1, "multi: apikey-or-jwt: refused");
-  row(refused(1, 0, READS(R1, R2 R1)) == 1, "multi: required, two requests in a later read: refused");
-  row(refused(1, 0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy" R2)) == 1,
-      "multi: required, the end of a body and the next request in one read: refused");
-  row(refused(1, 0, READS(R1 "GET /b HT")) == 1, "multi: required, a request and the start of the next in one read: refused");
+  row(refused(1, 0, READS(R1 R2)) == 0, "multi: required, one rule that takes every request: two requests in one read: not refused");
+  row(refused(2, 0, READS(R1 R2)) == 0, "multi: disabled: not refused");
+  row(refused(3, 0, READS(R1 R2)) == 0, "multi: jwt: not refused");
+  row(refused(4, 0, READS(R1 R2)) == 0, "multi: apikey-or-jwt: not refused");
+  row(refused(1, 0, READS(R1, R2 R1)) == 0, "multi: required, two requests in a later read: not refused");
+  row(refused(1, 0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy" R2)) == 0,
+      "multi: required, the end of a body and the next request in one read: not refused");
+  row(refused(1, 0, READS(R1 "GET /b HT")) == 0, "multi: required, a request and the start of the next in one read: not refused");
   row(refused(0, 0, READS(R1 R2)) == 0, "multi: api_key_auth not declared: not refused, as before");
   row(refused(1, 0, READS(R1)) == 0, "multi: required, one request in one read: not refused");
   row(refused(1, 0, READS(R1, R2, R1)) == 0, "multi: required, keep-alive requests, each in its own read: not refused");
@@ -253,6 +255,12 @@ int main(void)
       "multi: required, a body cut over two reads: not refused");
   row(refused(1, 0, READS(R2 "\r\n", R2)) == 0, "multi: required, an empty line behind a request: not refused");
   row(refused(1, 1, READS(R1 R2)) == 0, "multi: required, after a protocol switch: not refused");
+  pd = 1;
+  row(refused(1, 0, READS(R1 R2)) == 1, "multi: a prefill/decode rule, required: refused, as before");
+  row(refused(2, 0, READS(R1, R2 R1)) == 1, "multi: a prefill/decode rule, disabled, two requests in a later read: refused, as before");
+  row(refused(1, 0, READS(R1)) == 0, "multi: a prefill/decode rule, required, one request in one read: not refused");
+  row(refused(0, 0, READS(R1 R2)) == 0, "multi: a prefill/decode rule, api_key_auth not declared: not refused, as before");
+  pd = 0;
   routes = 1;
   row(refused(0, 0, READS(R1 R2)) == 1, "multi: a listener that routes by request: refused, as before");
   row(refused(0, 1, READS(R1 R2)) == 0, "multi: the same after a protocol switch: not refused, as before");
