@@ -5816,7 +5816,7 @@ h2_have_tepval:
                              "no healthy backend endpoint accepted the connection");
       }
       
-      return -1;
+      return 0;   /* answered: not forwarded again */
     }
     
     /* The idle leg makes room now that the new connection is there: its own

@@ -967,7 +967,7 @@ test_h2_slots: test_h2_slots.c $(H2FX_DEPS)
 
 .PHONY: test_h2slots
 test_h2slots: test_h2_slots
-	rc=0; for c in versions pairs tls choice queued busy refused; do \
+	rc=0; for c in versions pairs tls choice queued busy refused answered; do \
 	  ASAN_OPTIONS=detect_leaks=1 ./test_h2_slots $$c || rc=1; done; exit $$rc
 
 # The HTTP/2 answers the gateway writes itself (the eight-field refusal, the

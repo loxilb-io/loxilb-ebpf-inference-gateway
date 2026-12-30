@@ -23,6 +23,8 @@
  *   busy      every leg carries a stream: a further one is refused with
  *             REFUSED_STREAM, none is cut, and it is served once a leg is idle
  *   refused   the new backend does not accept: 503, and no leg was given up
+ *   answered  that 503 waits for the client's window and another frame of the
+ *             client arrives: the request is not forwarded, or answered, again
  *
  * Build: make test_h2slots (ASan + UBSan, the gateway object included).
  */
@@ -328,13 +330,36 @@ case_refused(void)
         slots_held());
 }
 
+static void
+case_answered(void)
+{
+  int32_t id;
+  void *body;
+
+  window(0);
+  h2fx_lpm = h2fx_pool("all.example", 1);
+  h2fx_connect_refuse = 1;
+  send_request(&id);
+  assert(h2fx_connect_calls == 1 && h2fx_stream(id));
+  body = h2fx_stream(id)->deny_body_ctx;
+  CHECK(h2fx_status[id / 2] == 503 && body && !*h2fx_body(id),
+        "a backend that does not accept: the 503's head is out, its body waits for the client's window");
+  assert(nghttp2_submit_ping(h2fx_cl, NGHTTP2_FLAG_NONE, NULL) == 0);
+  assert(h2fx_gw_read() == 0);
+  CHECK(h2fx_connect_calls == 1, "another frame arrives: no further connect (%d in all)", h2fx_connect_calls);
+  CHECK(h2fx_stream(id) && h2fx_stream(id)->deny_body_ctx == body, "and no second answer");
+  window(65535);
+  CHECK(strstr(h2fx_body(id), "backend_unreachable") && !h2fx_reset[id / 2] && !h2fx_stream(id),
+        "the window opens: the 503 arrives whole ('%s', reset %u)", h2fx_body(id), h2fx_reset[id / 2]);
+}
+
 int
 main(int argc, char **argv)
 {
   static const struct { const char *name; void (*run)(void); } cases[] = {
     { "versions", case_versions }, { "pairs", case_pairs }, { "tls", case_tls },
     { "choice", case_choice }, { "queued", case_queued }, { "busy", case_busy },
-    { "refused", case_refused },
+    { "refused", case_refused }, { "answered", case_answered },
   };
 
   assert(argc == 2);
