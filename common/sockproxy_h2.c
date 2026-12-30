@@ -66,6 +66,9 @@ extern void emit_trace_event(proxy_fd_ent_t *pfe, uint8_t event_type, uint32_t d
 extern int is_tracing_enabled(void);
 #endif
 
+/* The rule a request is gated by (sockproxy_routing.c). */
+proxy_epval_t *sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                                  const char *hdr_model, const char *body_model);
 static int proxy_h2_send_ai_deny(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream,
     int status_code, int retry_after, int retry_body,
     const char *error_code, const char *error_msg, int stage);
@@ -202,6 +205,7 @@ create_stream(proxy_h2_session_t *session, int32_t stream_id)
   stream->stream_id = stream_id;
   stream->state = H2_STREAM_IDLE;
   stream->backend_ep_idx = -1;
+  stream->ai_gw_mode = session->pfe ? ((proxy_fd_ent_t *)session->pfe)->ai_gw_mode : 0;
   stream->created_ts = time(NULL);
   stream->last_activity_ts = stream->created_ts;
   
@@ -3255,14 +3259,14 @@ proxy_h2_inject_resp_headers(stream_mapping_t *mapping,
  */
 /* The deny record of a refusal made on one stream outside the gate's verdict
  * frame, with the identity the gate stamped on the stream. Taken before the
- * answer: the answer can free the stream. AI-gateway connections only, as
- * on HTTP/1.1. */
+ * answer: the answer can free the stream. Streams of AI-gateway rules only,
+ * as on HTTP/1.1. */
 static void
 h2_record_local_deny(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream,
                      int stage, int status_code, const char *model,
                      const char *error_code)
 {
-  if (!pfe || !pfe->ai_gw_mode || !stream)
+  if (!pfe || !stream || !stream->ai_gw_mode)
     return;
   ai_gw_record_local_deny(stage, stream->request_id, notify_worker_id(),
                           stream->svc_ident, model, stream->tenant_id,
@@ -4954,6 +4958,8 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
   sp_json_scan_init(&body_scan);
   int body_model_rc = -1;
   int json_media = sp_h2_json_media(stream->content_type);
+  /* With an L7 policy on the listener, its first rule and the connection's own limits hold. */
+  const int by_rule = !(ent && l7_policy_on(ent));
   if (json_media && stream->data_buf && stream->data_len) {
     body_model_rc = sp_json_scan_feed(&body_scan, (const char *)stream->data_buf,
                                       stream->data_len);
@@ -4961,7 +4967,24 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       body_model_rc = sp_json_scan_finish(&body_scan);
     if (!body_model_rc)
       snprintf(body_model, sizeof(body_model), "%s", body_scan.model);
+  } else if (!json_media && by_rule) {
+    /* A body sent without a JSON type names its model all the same, for the
+     * gate and for the routing below, as on HTTP/1.1. */
+    (void)extract_model_field((const char *)stream->data_buf, stream->data_len,
+                              body_model, sizeof(body_model));
   }
+
+  // Host (:authority without its port) and path of the pool lookups below.
+  char lookup_host[256];
+  strip_port_from_hostname(stream->authority, lookup_host, sizeof(lookup_host));
+  const char *request_path = stream->path[0] ? stream->path : "/";
+
+  /* The rule this stream is checked, counted and stripped by: the one it will
+   * be routed to, as for an HTTP/1.1 request (sp_route_gate_pool). */
+  proxy_epval_t *gate_pool = !by_rule ? ent_pool0 :
+    sp_route_gate_pool(ent, lookup_host, request_path, stream->x_model_header, body_model);
+  stream->ai_gw_mode = gate_pool ? gate_pool->ai_gw_mode : 0;
+
   if (stream->content_type_count > 1 || body_model_rc == SP_JSON_DUPLICATE_MODEL ||
       body_model_rc == SP_JSON_DUPLICATE_USER || body_model_rc == SP_JSON_INVALID_MODEL ||
       body_model_rc == SP_JSON_INVALID) {
@@ -4978,14 +5001,14 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
     return 0;
   }
 
-  if (ent_pool0) {
+  if (gate_pool) {
     /* The service identity feeds the QoS ladder (rule-scope defaults and
      * the keyless per-VIP bucket) — an AI-gateway concern. Withhold it on
      * non-AI rules so a plain H2 service with an undeclared policy never
      * pays a per-request ladder probe it paid nothing for before (H1 runs
      * its whole gate only on ai_gw_mode connections). */
     char adm_svc_ident[64] = "";
-    if (ent_pool0->ai_gw_mode)
+    if (gate_pool->ai_gw_mode)
       ai_gw_svc_ident(ent->key.xip, ent->key.xport,
                       adm_svc_ident, sizeof(adm_svc_ident));
 
@@ -5007,7 +5030,7 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       .api_key = stream->x_api_key_raw,
       .bearer = stream->bearer_raw,
       .bearer_oversize = stream->bearer_oversize,
-      .jwt_profile = ent_pool0->jwt_auth_profile,
+      .jwt_profile = gate_pool->jwt_auth_profile,
       .body = (const char *)stream->data_buf,
       .body_len = stream->data_len,
       /* Media gating scopes framing validation, not model authorization.
@@ -5019,7 +5042,7 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       .class_on = ai_gw_class_on(),
       .objective_hint = stream->obj_hint.name,
       .objective_strict_of = sp_resv_objective_strict_of,
-      .auth_mode = ent_pool0->apikey_auth,
+      .auth_mode = gate_pool->apikey_auth,
       .default_tokens_of = sp_resv_default_tokens_of,
       .default_tokens_arg = &adm_route,
       .svc_ident = adm_svc_ident,
@@ -5049,7 +5072,7 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       /* Served, but neither authenticated nor attributable to a tenant —
        * report it exactly as the H1 gate does, and only for AI-gateway
        * rules (H1 runs its gate only on ai_gw_mode connections). */
-      if (ent_pool0->ai_gw_mode) {
+      if (gate_pool->ai_gw_mode) {
         char um_vip[INET6_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &ent->key.xip, um_vip, sizeof(um_vip));
         llb_ai_record_unmetered(um_vip);
@@ -5107,8 +5130,8 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
       stream->auth_fwd_identity =
         (adm.auth_flags & AI_GW_AUTHF_FWD_IDENTITY) ? 1 : 0;
       stream->auth_jwt_capable =
-        (ent_pool0->apikey_auth == 3 ||
-         ent_pool0->apikey_auth == 4) ? 1 : 0;
+        (gate_pool->apikey_auth == 3 ||
+         gate_pool->apikey_auth == 4) ? 1 : 0;
       stream->auth_netid_fwd = adm.net_forward_identity ? 1 : 0;
       if (adm.res_epoch != 0) {
         stream->usage_reserved_toks = adm.reserved_toks;
@@ -5138,23 +5161,11 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
                               sizeof(SP_NATIVE_PRIO_BODY_KEY) - 1,
                               SP_NATIVE_PRIO_RENAMED,
                               sizeof(SP_NATIVE_PRIO_RENAMED) - 1) > 0)
-        sp_native_prio_note(&ent_pool0->fc, adm_svc_ident, 0, 1);
+        sp_native_prio_note(&gate_pool->fc, adm_svc_ident, 0, 1);
       stream->admit_mono_ns = get_timestamp_ns();
     }
   }
   
-  // ✅ FIX: Use stream->authority for HTTP/2 endpoint lookup (not pfe->host_url)
-  // In HTTP/2, hostname comes from :authority pseudo-header stored in stream->authority
-  // In HTTP/1.1, hostname comes from Host header stored in pfe->host_url
-  const char *lookup_host_raw = stream->authority[0] ? stream->authority : "";
-  
-  // Strip port from :authority before lookup (e.g., "example.com:9090" → "example.com")
-  char lookup_host[256];
-  strip_port_from_hostname(lookup_host_raw, lookup_host, sizeof(lookup_host));
-  
-  // P6: Extract path (already available in stream->path, line 331)
-  const char *request_path = stream->path[0] ? stream->path : "/";
-
   // Model for endpoint selection, H1 parity (sockproxy_ep.c Criterion B/C):
   // the gate's resolution wins on enforcing services; non-enforcing services
   // keep the legacy header-first derivation. Derived HERE, before the L7
@@ -5247,6 +5258,16 @@ proxy_h2_forward_to_backend(proxy_fd_ent_t *pfe, proxy_h2_stream_t *stream)
   // (the old hardwired "" could only ever hit rules stored without a model).
   tepval = find_endpoint_lpm(ent, lookup_host, request_path, lookup_model);
 
+  /* The rule asks for a credential and the gate checked another (the rules
+   * changed between the two lookups): refused, as on HTTP/1.1. */
+  if (tepval && tepval->apikey_auth != 0 && tepval->apikey_auth != 2 &&
+      (!gate_pool || tepval->apikey_auth != gate_pool->apikey_auth ||
+       strcmp(tepval->jwt_auth_profile, gate_pool->jwt_auth_profile) != 0)) {
+    h2_send_local_refusal(pfe, stream, AI_GW_STAGE_AUTH, 503, lookup_model, "policy_store_unavailable",
+                          "the credential was not checked against the request's rule");
+    return 0;
+  }
+
 h2_have_tepval:
   if (!tepval) {
     log_error("[HTTP/2] No endpoint found for host=%s path=%s",
@@ -5294,6 +5315,13 @@ h2_have_tepval:
 
     return -1;
   }
+
+  /* The connection's idle timeout is the longest of the rules its streams
+   * reached; 0, none, is the longest. */
+  uint32_t idle = tepval->inactive_timeout_sec, held = pfe->inactive_timeout_sec;
+  if (by_rule && (!pfe->h2_session->idle_by_rule || (held && (!idle || idle > held))))
+    __atomic_store_n(&pfe->inactive_timeout_sec, idle, __ATOMIC_RELAXED);
+  pfe->h2_session->idle_by_rule = 1;
 
   /* A rule installed with no endpoints (sockproxy_no_ep.h): the stream is
    * answered here and goes to no other rule. No admission gate or selector
@@ -5713,6 +5741,8 @@ h2_have_tepval:
     
     /* Loaded once: the context may be replaced while this runs. */
     void *epctx = proxy_ent_epctx(ent);
+    if (by_rule)
+      pfe->backend_keepalive_sec = tepval->backend_keepalive_sec;
     backend_fd = proxy_setup_ep_connect(ep_ip, ep_port, ep_proto,
                                          epctx,  // SSL context for backend
                                          epctx ? &backend_ssl : NULL,  // Store SSL handle
@@ -5933,7 +5963,13 @@ h2_have_tepval:
    * forwarding the secret is never an acceptable fallback. */
   nghttp2_nv *security_headers_nv = NULL;
   int security_headers_built = 0;
-  uint8_t security_policy = ent_pool0 ? ent_pool0->apikey_auth : 0;
+  /* The routed rule's: a listener that is not gated by request can hold rules
+   * that differ in whether they declare api_key_auth. A credential the gate
+   * checked for another rule is the gateway's all the same. */
+  const proxy_epval_t *strip_pool = by_rule ? tepval : gate_pool;
+  uint8_t security_policy = strip_pool ? strip_pool->apikey_auth : 0;
+  if (!security_policy && gate_pool && gate_pool->apikey_auth != 2)
+    security_policy = gate_pool->apikey_auth;
   int hygiene_jwt = stream->ai_admitted && stream->auth_jwt_capable;
   /* The same declaration closes the response direction: see the final
    * response in proxy_h2_backend_on_frame_recv_callback. */
@@ -6008,11 +6044,11 @@ h2_have_tepval:
     nheaders = n;
   }
 
-  /* A client's x-vllm-priority does not leave an AI-gateway connection while
+  /* A client's x-vllm-priority does not leave by an AI-gateway rule while
    * the class stage is on: the tenant band decides the order (H1 parity,
    * sp_native_priority_strip; sockproxy_native_prio.h has why). The list is
    * rebuilt only when the header is there. */
-  if (!pfe->odir && pfe->ai_gw_mode && ai_gw_class_on()) {
+  if (!pfe->odir && stream->ai_gw_mode && ai_gw_class_on()) {
     int dropped = 0;
 
     for (size_t i = 0; i < nheaders; i++)

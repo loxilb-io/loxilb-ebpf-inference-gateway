@@ -370,33 +370,47 @@ test_host_case_folding(void)
   del_pool(&service, &lower);
 }
 
-/* A listener reads a request body only where a pool of it routes, checks
- * or balances by what the body holds. Every row is printed, so a run shows
- * each listener the rule gets wrong, not only the first. */
+/* The model check is the request's rule's: a body is read where the rule the
+ * request reaches (host and path; a model is not known yet) routes, checks or
+ * balances by what the body holds, or where a rule that names a model can be
+ * reached by it. Every row is printed, so a run shows each request the rule
+ * gets wrong, not only the first. */
 static int body_fail;
 
 static void
-body_row(const char *name, const proxy_map_ent_t *ent, int want)
+body_req_row(const char *name, proxy_map_ent_t *ent, const char *host, const char *path, int want)
 {
-  int got = sp_route_reads_body(ent);
+  int got = sp_route_reads_body(ent, host, path);
 
-  printf("%s reads_body %-52s want %d got %d\n",
+  printf("%s reads_body %-60s want %d got %d\n",
          got == want ? "ok  " : "FAIL", name, want, got);
   if (got != want)
     body_fail++;
 }
 
-/* One plain pool beside a pool that has the named reader. */
+/* A request to app.example/a. */
+static void
+body_row(const char *name, proxy_map_ent_t *ent, int want)
+{
+  body_req_row(name, ent, "app.example", "/a", want);
+}
+
+/* One plain pool beside a pool that has the named reader: a request to each. */
 static void
 body_reader_row(const char *name, void (*set)(proxy_epval_t *))
 {
   proxy_map_ent_t l = {0};
   proxy_epval_t plain, reader;
+  char what[96];
 
   add_pool(&l, &plain, "app.example|/a", 1601);
   add_pool(&l, &reader, "app.example|/b", 1602);
   set(&reader);
-  body_row(name, &l, 1);
+  assert(sp_pool_index_publish(&l) == 0);
+  snprintf(what, sizeof(what), "%s: to that pool", name);
+  body_req_row(what, &l, "app.example", "/b/x", 1);
+  snprintf(what, sizeof(what), "%s: to the plain pool", name);
+  body_req_row(what, &l, "app.example", "/a/x", 0);
   HASH_CLEAR(hh, l.val.ephash);
   assert(sp_pool_index_publish(&l) == 0);
 }
@@ -429,7 +443,8 @@ body_radix_rows(void)
   body_row("plain pool and a pool, prefix routing off", &l, 0);
   arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_RADIX;
   assert(sp_radix_apply(&r, &arg) == SP_RADIX_CREATED);
-  body_row("the same pool, prefix routing switched on", &l, 1);
+  body_req_row("the same pool, prefix routing switched on", &l, "app.example", "/b", 1);
+  body_row("the plain pool beside it", &l, 0);
   arg.prefix_affinity_mode = SP_PREFIX_AFFINITY_OFF;
   assert(sp_radix_apply(&r, &arg) == SP_RADIX_DISABLED && r.radix != NULL);
   body_row("the same pool, prefix routing switched off", &l, 0);
@@ -437,6 +452,60 @@ body_radix_rows(void)
   r.radix = NULL;
   HASH_CLEAR(hh, l.val.ephash);
   assert(sp_pool_index_publish(&l) == 0);
+}
+
+/* A model rule beside the plain rule a request reaches with no model known:
+ * read exactly where the lookup reaches the model rule, for every kind of host
+ * and path match. The plain rule's host is phost, the listener 10.0.0.1:8080. */
+static void
+body_match_row(const char *name, const char *phost, const char *mkey, int mode,
+               const char *host, const char *path, int want)
+{
+  proxy_map_ent_t l = {0};
+  proxy_epval_t p, m;
+  char row[96];
+
+  inet_pton(AF_INET, "10.0.0.1", &l.key.xip);
+  l.key.xport = htons(8080);
+  add_pool(&l, &p, phost, 1651);
+  add_pool(&l, &m, mkey, 1652);
+  m.path_match_mode = (uint8_t)mode;
+  assert(find_endpoint_lpm(&l, host, path, "") == &p);
+  if (!strstr(mkey, "|x"))
+    assert((find_endpoint_lpm(&l, host, path, "model-a") == &m) == want);
+  snprintf(row, sizeof(row), "match: %s", name);
+  body_req_row(row, &l, host, path, want);
+  del_pool(&l, &m);
+  del_pool(&l, &p);
+}
+
+static void
+body_match_rows(void)
+{
+  const char *h = "app.example", *own = "10.0.0.1:8080", *w = "*.wild.example";
+
+  body_match_row("exact host", h, "app.example||model-a", 0, h, "/x", 1);
+  body_match_row("a host that differs only in case", h, "app.example||model-a", 0, "APP.Example", "/x", 1);
+  body_match_row("a longer host that begins as the rule's", w, "a.wild||model-a", 0, "a.wild.example", "/x", 0);
+  body_match_row("a wildcard host", w, "*.wild.example||model-a", 0, "a.b.wild.example", "/x", 1);
+  body_match_row("a wildcard host of another domain", h, "*.wild.example||model-a", 0, h, "/x", 0);
+  body_match_row("the listener's own address", own, "10.0.0.1:8080||model-a", 0, h, "/x", 1);
+  body_match_row("the same with a path", own, "10.0.0.1:8080|/v1|model-a", 1, h, "/v1/x", 1);
+  body_match_row("the same behind the host's own plain rule", h, "10.0.0.1:8080||model-a", 0, h, "/x", 0);
+  for (int mode = 0; mode <= 1; mode++) {
+    body_match_row(mode ? "path mode prefix: the path" : "path mode 0: the path", h, "app.example|/v1|model-a", mode, h, "/v1", 1);
+    body_match_row(mode ? "path mode prefix: below it" : "path mode 0: below it", h, "app.example|/v1|model-a", mode, h, "/v1/x", 1);
+    body_match_row(mode ? "path mode prefix: /v10" : "path mode 0: /v10", h, "app.example|/v1|model-a", mode, h, "/v10", 0);
+  }
+  body_match_row("path mode prefix: with a query", h, "app.example|/v1|model-a", 1, h, "/v1?q=1", 1);
+  body_match_row("path mode exact: the path", h, "app.example|/v1|model-a", 2, h, "/v1", 1);
+  body_match_row("path mode exact: with a query", h, "app.example|/v1|model-a", 2, h, "/v1?q=1", 1);
+  body_match_row("path mode exact: below it", h, "app.example|/v1|model-a", 2, h, "/v1/x", 0);
+  body_match_row("a path that holds '|'", h, "app.example|/a|b|model-a", 1, h, "/a|b/x", 1);
+  body_match_row("a model that holds '|'", h, "app.example|/v1|model-a|x", 1, h, "/v1", 1);
+  body_match_row("path /", h, "app.example|/|model-a", 1, h, "/x", 1);
+  body_match_row("path /, an empty request path", h, "app.example|/|model-a", 1, h, "", 1);
+  body_match_row("path / exact, an empty request path", h, "app.example|/|model-a", 2, h, "", 1);
 }
 
 static void
@@ -471,10 +540,28 @@ test_listener_reads_body(void)
   /* A pool that names a model, with a path and without one. */
   add_pool(&mixed, &p5, "app.example|/a", 1621);
   add_pool(&mixed, &m1, "app.example|/v1|model-a", 1622);
-  body_row("plain pool and a path|model pool", &mixed, 1);
+  body_row("plain pool and a path|model pool: to the plain pool", &mixed, 0);
+  body_req_row("the same: to the model pool's path", &mixed, "app.example", "/v1/x", 1);
+  body_req_row("the same: to no pool", &mixed, "other.example", "/zzz", 1);
+  body_req_row("the same: with no usable Host", &mixed, NULL, "/a", 1);
   /* The rule follows the listener's pools: the model rule is deleted. */
   del_pool(&mixed, &m1);
   body_row("the same listener after the model pool is deleted", &mixed, 0);
+  /* A model rule on the plain rule's own host and path: only the body says. */
+  add_pool(&mixed, &m1, "app.example|/a|model-a", 1625);
+  body_row("plain pool and a model pool on one host and path", &mixed, 1);
+  del_pool(&mixed, &m1);
+  add_pool(&mixed, &m1, "app.example|/a/deep|model-a", 1626);
+  body_req_row("a model pool below the plain pool's path: a request below it", &mixed, "app.example", "/a/deep/x", 1);
+  body_row("the same: a request above it", &mixed, 0);
+  del_pool(&mixed, &m1);
+  /* A model rule on every path of the host, and one on another host. */
+  add_pool(&mixed, &m1, "app.example||model-a", 1627);
+  body_row("plain pool and a host||model pool of its host", &mixed, 1);
+  del_pool(&mixed, &m1);
+  add_pool(&mixed, &m1, "other.example||model-a", 1628);
+  body_row("plain pool and a host||model pool of another host", &mixed, 0);
+  del_pool(&mixed, &m1);
   del_pool(&mixed, &p5);
   add_pool(&hostmodel, &m2, "app.example||model-a", 1623);
   body_row("one host||model pool", &hostmodel, 1);
@@ -485,6 +572,14 @@ test_listener_reads_body(void)
   add_pool(&pipe, &pp, "app.example|/a|b", 1624);
   body_row("plain pool whose path holds '|'", &pipe, 1);
   del_pool(&pipe, &pp);
+
+  body_match_rows();
+  /* Every pool names a model or is an AI-gateway one: no request is left out. */
+  add_pool(&hostmodel, &m1, "app.example|/a|model-a", 1629);
+  add_pool(&hostmodel, &m2, "app.example|/b|model-b", 1630);
+  body_req_row("two model pools: to no pool", &hostmodel, "other.example", "/zzz", 1);
+  del_pool(&hostmodel, &m2);
+  del_pool(&hostmodel, &m1);
 
   /* Every other reader of the body, one at a time beside a plain pool. */
   body_reader_row("plain pool and an AI-gateway pool", set_ai_gw);

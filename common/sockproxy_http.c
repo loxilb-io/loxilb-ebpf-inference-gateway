@@ -11827,12 +11827,12 @@ sp_conn_follow_rule(proxy_fd_ent_t *pfe, const proxy_epval_t *pool)
 }
 
 /* The request is routed to a rule that enforces a credential, and its gate
- * ran for one that does not (0 and 2 are the two values that do not). */
+ * ran for one that does not (0 and 2) or that asks for another kind. */
 static int
 sp_gate_skipped(const proxy_fd_ent_t *pfe, const proxy_epval_t *pool)
 {
   return pool->apikey_auth != 0 && pool->apikey_auth != 2 &&
-         (pfe->apikey_auth == 0 || pfe->apikey_auth == 2);
+         pfe->apikey_auth != pool->apikey_auth;
 }
 
 /* The rule the request in hand is gated by: its own (sp_route_gate_pool). */
@@ -11872,7 +11872,7 @@ sp_h1_gate_pool(proxy_fd_ent_t *pfe)
 
 /* Dispatch has fixed the request's rule (proxy_setup_ep__) and chosen no
  * backend yet: the connection follows it. -1, the answer written, when the
- * rule enforces a credential and the request's gate ran for one that does not. */
+ * rule enforces a credential and the request's gate did not check that kind. */
 int
 sp_h1_dispatch_rule(proxy_fd_ent_t *pfe, proxy_epval_t *pool)
 {
@@ -11890,7 +11890,7 @@ sp_h1_dispatch_rule(proxy_fd_ent_t *pfe, proxy_epval_t *pool)
   if (!skipped)
     return 0;
   log_warn("[AIGateway] fd=%d refused 503: routed to a rule that enforces a credential "
-           "(%s), gated for one that does not", pfe->fd, pool->ephash_key);
+           "(%s), gated for another", pfe->fd, pool->ephash_key);
   proxy_record_local_deny(pfe, AI_GW_STAGE_AUTH, 503, "policy_store_unavailable");
   sp_h1_send_admit_deny(pfe, AI_GW_STAGE_AUTH, 503, 5, 0, "policy_store_unavailable",
                         "the credential was not checked against the request's rule");
@@ -12570,12 +12570,18 @@ handle_on_headers_complete(llhttp_t* parser)
   if (pfe->odir == 0 && pfe->http_content_type_count > 1 && !sp_mcp_enabled(pfe))
     return sp_h1_json_refuse(pfe, "duplicate_content_type");
   pfe->json_guard_chunked = (parser->flags & F_CHUNKED) != 0;
-  /* A JSON or form body is read for a model only where a rule of the
-   * listener routes by what it holds. A build with a body scanner compiled
+  /* A JSON or form body is read for a model only where the request's rule
+   * routes by what it holds. A build with a body scanner compiled
    * in goes on reading every body. */
 #if !defined(HAVE_PII_DETECTION) && !defined(HAVE_LLAMAFIREWALL)
-  if (pfe->odir == 0 && pfe->http_body_media && pfe->head)
-    pfe->body_pass = !sp_route_reads_body((const proxy_map_ent_t *)pfe->head);
+  if (pfe->odir == 0 && pfe->http_body_media && pfe->head) {
+    char host[256];
+
+    if (pfe->http_hvok)
+      strip_port_from_hostname(pfe->host_url, host, sizeof(host));
+    pfe->body_pass = !sp_route_reads_body((proxy_map_ent_t *)pfe->head, pfe->http_hvok ? host : NULL,
+                                          pfe->http_path_ok ? pfe->request_path : "/");
+  }
 #endif
   if (pfe->odir == 0 && (pfe->http_body_media & SP_H1_MEDIA_JSON) &&
       !sp_mcp_enabled(pfe) && !pfe->body_pass &&
@@ -12583,6 +12589,21 @@ handle_on_headers_complete(llhttp_t* parser)
     pfe->json_guard_active = 1;
   if (sp_mcp_enabled(pfe)) return sp_mcp_h1_headers(pfe, parser);
   return 0;                          /* 0: parse the body that follows */
+}
+
+/* A body whose type is not read is relayed as it comes above this length and
+ * held whole up to it: asked by the read path and by the gate. */
+#define SP_H1_BODY_STREAMS(pfe) ((pfe)->http_content_length > 64 * 1024)
+
+/* The body of the complete request in rcvbuf; NULL when it has none. */
+static const char *
+sp_h1_buffered_body(const proxy_fd_ent_t *pfe, size_t *len)
+{
+  const uint8_t *end = pfe->http_content_length > 0 && pfe->rcv_off > 4 ?
+                       memmem(pfe->rcvbuf, pfe->rcv_off, "\r\n\r\n", 4) : NULL;
+
+  *len = end ? pfe->rcv_off - (size_t)(end + 4 - pfe->rcvbuf) : 0;
+  return end ? (const char *)(end + 4) : NULL;
 }
 
 int
@@ -12630,24 +12651,25 @@ handle_on_message_complete(llhttp_t* parser)
   // (i.e., when ai_gw_mode==1, set by SSEMode or PDDisaggMode on the service rule).
   if (pfe->odir == 0 && pfe->head) {
     proxy_map_ent_t *hent = (proxy_map_ent_t *)pfe->head;
+    size_t gate_body_len = 0;
+    const char *gate_body = NULL;
+
+    /* A body sent without a JSON type names its model for the gate as it does
+     * for dispatch, which reads it from the same bodies (extract_llm_prefix):
+     * a form, and any other type up to the size that is streamed. */
+    if (!pfe->json_guard_active && !pfe->body_pass && !sp_mcp_enabled(pfe) &&
+        (pfe->http_body_media || !SP_H1_BODY_STREAMS(pfe)) &&
+        sp_listener_gates_by_request(hent)) {
+      gate_body = sp_h1_buffered_body(pfe, &gate_body_len);
+      (void)extract_model_field(gate_body, gate_body_len, pfe->prefix_key.model,
+                                sizeof(pfe->prefix_key.model));
+    }
     proxy_epval_t *pool0 = sp_h1_gate_pool(pfe);
     if (pool0 && pool0->ai_gw_mode) {
-      const char *gate_body = NULL;
-      size_t gate_body_len = 0;
-
-      /* Locate the body in rcvbuf (the message is complete here); it feeds
-       * the gate's body-first model resolution and the pre-admission token
-       * reservation. */
-      if (pfe->http_content_length > 0 && pfe->rcv_off > 4) {
-        for (size_t i = 0; i + 3 < pfe->rcv_off; i++) {
-          if (pfe->rcvbuf[i] == '\r' && pfe->rcvbuf[i+1] == '\n' &&
-              pfe->rcvbuf[i+2] == '\r' && pfe->rcvbuf[i+3] == '\n') {
-            gate_body = (const char *)(pfe->rcvbuf + i + 4);
-            gate_body_len = pfe->rcv_off - (i + 4);
-            break;
-          }
-        }
-      }
+      /* The body feeds the gate's body-first model resolution and the
+       * pre-admission token reservation. */
+      if (!gate_body)
+        gate_body = sp_h1_buffered_body(pfe, &gate_body_len);
 
       /* One gate, shared across protocol parsers: every policy decision --
        * enforcement mode, credential validation, the body-first effective
@@ -16661,7 +16683,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                                !pfe->json_guard_active && !pfe->http_pok;
 
           if (pfe->http_hdrs_done && is_streamable &&
-              (pfe->http_content_length > (64 * 1024) ||
+              (SP_H1_BODY_STREAMS(pfe) ||
                (pfe->json_guard_active && pfe->json_guard_chunked) ||
                chunked_stream)) {
             if (json_stream_fallback) {
@@ -16955,9 +16977,11 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                * relayed: nothing more from the client is, and the connection
                * ends once the owed answers are out, as one whose pool is gone
                * does (held_end, sockproxy_held_conn.h). */
-              int ka_route = 0;
-              if (ka_keep && ka_l7 == KA_L7_AS_TODAY &&
-                  sp_route_keepalive_moves(pfe, (proxy_map_ent_t *)pfe->head)) {
+              int ka_route = ka_keep && ka_l7 == KA_L7_AS_TODAY &&
+                             sp_route_keepalive_moves(pfe, (proxy_map_ent_t *)pfe->head);
+              /* A changed model gives the leg up too: not under an owed answer. */
+              if (ka_route || (ka_reason == KA_LEG_MODEL && !sp_mcp_enabled(pfe) &&
+                               !l7_policy_on((proxy_map_ent_t *)pfe->head))) {
                 uint32_t rt_before;
 
                 if (sp_answer_owed_before(pfe, &rt_before)) {
@@ -16972,7 +16996,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                   atomic_store_explicit(&pfe->held_end, 1, memory_order_release);
                   end_now = sp_pool_held_end_due(pfe);
                   PROXY_ENT_UNLOCK(pfe);
-                  log_debug("[KA_ROUTE] fd=%d request %u routes to another rule while an "
+                  log_debug("[KA_ROUTE] fd=%d request %u goes to another rule or model while an "
                             "answer is owed: not relayed, the connection ends after "
                             "the owed answer%s", pfe->fd, rt_before + 1,
                             end_now ? " (already out)" : "");
@@ -16983,7 +17007,6 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
                   goto burst_break;
                 }
                 ka_keep = 0;
-                ka_route = 1;
               }
               /* Prefix routing: a kept leg is released only when this request,
                * on a new connection, would get a radix HIT that excludes the
