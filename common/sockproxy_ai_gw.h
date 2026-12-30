@@ -465,9 +465,11 @@ extern void llb_ai_token_quota_release(char *tenant_id, char *model_name,
  *               prompt_est + max_tokens, plus what was left of
  *               default_tokens. This, not the asked amount, is what the
  *               caller echoes at settlement. Meaningful when *res_epoch != 0
- *   result      output structure; on denial decision=3, retry_after set and
- *               error_code = "token_quota_would_exceed" (distinct from the
- *               post-hoc "token_quota_exceeded" latch denial)
+ *   result      output structure; on denial decision=3 and error_code is
+ *               "token_quota_would_exceed" with retry_after >= 1, or
+ *               "token_reservation_too_large" with retry_after 0 when the
+ *               claim is larger than a bucket can ever hold (both distinct
+ *               from the post-hoc "token_quota_exceeded" latch denial)
  *
  * Returns:
  *    0  admitted (or no quota configured); *res_epoch tags the reservation

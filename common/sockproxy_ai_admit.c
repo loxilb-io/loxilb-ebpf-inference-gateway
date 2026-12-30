@@ -680,8 +680,14 @@ admit_metered(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res,
                                      (char *)svc_ident,
                                      resv_prompt, resv_max, resv_default,
                                      &rs_epoch, &rs_granted, &rs_dec) != 0) {
-        set_deny(res, AI_GW_STAGE_RESERVE, 429, rs_dec.retry_after, 1,
-                 rs_dec.error_code, "");
+        /* A shortfall that passes with time always has a hint of at least
+         * 1 s. No hint means the claim is larger than a bucket can ever
+         * hold: no Retry-After, and a message in place of retry_after. */
+        int passes = rs_dec.retry_after > 0;
+        set_deny(res, AI_GW_STAGE_RESERVE, 429, rs_dec.retry_after, passes,
+                 rs_dec.error_code,
+                 passes ? "" : "Prompt estimate plus max_tokens exceeds the "
+                 "token quota capacity; reduce them or raise the limit");
         /* Log parity: the inlined gate reported what it asked for. The
          * default is left out: it is never what was refused. */
         res->reserved_toks = (uint32_t)(resv_prompt + resv_max);
