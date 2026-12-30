@@ -933,6 +933,16 @@ test_h2_radix: test_h2_radix.c $(H2FX_DEPS)
 test_h2radix: test_h2_radix
 	ASAN_OPTIONS=detect_leaks=1 ./test_h2_radix
 
+# A stream is checked, counted and limited by its own rule on a listener with
+# more than one. The strips are the product's (sockproxy_ai_security.c).
+test_h2_gate_rule: test_h2_gate_rule.c $(H2FX_DEPS) sockproxy_ai_security.c sockproxy_ai_security.h
+	$(H2FX_LINK) -o $@ test_h2_gate_rule.c sockproxy_ai_security.c $(H2FX_SRCS) sockproxy_h2_asan.o \
+		-lnghttp2 -lssl -lcrypto -lpthread
+
+.PHONY: test_h2gaterule
+test_h2gaterule: test_h2_gate_rule
+	ASAN_OPTIONS=detect_leaks=1 ./test_h2_gate_rule
+
 # The HTTP/2 answers the gateway writes itself (the eight-field refusal, the
 # 401, each read and each reset with its body still queued) and the strip of a
 # backend's X-Loxilb-Refusal-* hold nothing per stream: 10000 cycles of the

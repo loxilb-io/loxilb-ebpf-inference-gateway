@@ -318,6 +318,11 @@ sp_pool_index_publish(proxy_map_ent_t *ent)
        * a wildcard rule, so count them here, once per change. */
       if (p->ephash_key[0] == '*' && p->ephash_key[1] == '.')
         ix->n_wildcard++;
+      if (n > 1 && p->ai_gw_mode)
+        ix->gates_by_request = 1;
+      const char *m = strchr(p->ephash_key, '|');   /* "host|path|model" */
+      if (p->ai_gw_mode || (m && (m = strchr(m + 1, '|')) && m[1]))
+        ix->n_model_ai++;
     }
     ix->first = ix->order[0];
     ix->routes_by_request = index_routes_by_request(ent, ix);

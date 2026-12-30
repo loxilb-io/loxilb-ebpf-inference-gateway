@@ -410,18 +410,15 @@ sp_listener_routes_by_request(const proxy_map_ent_t *node)
   return (int)ix->routes_by_request;   /* set when the index is published */
 }
 
-/* HTTP/1.1: 1 when the admission gate asks for the request's own rule: the
- * listener has more than one rule and an AI-gateway rule among them. Read
- * from the pools at each call: a rule update writes a pool's kind in place. */
+/* 1 when the admission gate asks for the request's own rule: the listener
+ * has more than one rule and an AI-gateway rule among them. A pool's kind is
+ * fixed before it is linked, so the answer is the published index's. */
 int
 sp_listener_gates_by_request(const proxy_map_ent_t *node)
 {
   const sp_pool_index_t *ix = sp_pool_index(node);
 
-  for (uint32_t i = 0; ix && ix->n > 1 && i < ix->n; i++)
-    if (ix->order[i]->ai_gw_mode)
-      return 1;
-  return 0;
+  return ix && ix->gates_by_request;
 }
 
 #define SP_POOL_ENFORCES(p) ((p) && (p)->apikey_auth != 0 && (p)->apikey_auth != 2)
@@ -458,27 +455,56 @@ sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
 }
 
 /* A pool reads the body when its rule names a model (the key's third field;
- * a path that holds '|' reads as one, so such a listener goes on reading) or
- * routes, checks or balances by the body. One such pool decides for the
- * listener; a listener with an L7 policy, and one with no pool, go on reading. */
+ * a path that holds '|' reads as one, so such a pool goes on reading) or
+ * routes, checks or balances by the body. */
+static int
+sp_pool_reads_body(const proxy_epval_t *p)
+{
+  return sp_pool_key_model(p)[0] != '\0' || p->ai_gw_mode ||
+         p->pd_disagg_enabled || p->mcp_stateless || p->epp_mode ||
+         p->kv_exact_mode || sp_radix_active(p) || p->session_header_enabled ||
+         p->select == PROXY_SEL_CHWBL || p->select == PROXY_SEL_GPU_AWARE ||
+         p->select == PROXY_SEL_WRR_HASH;
+}
+
+/* The pools decide alone where all of them read the body or none does. On a
+ * mixed listener it is the request's rule: the one its host and path reach
+ * with no model known, else one a model in the body could name. A listener
+ * with an L7 policy, one with no pool, and a request to no rule go on reading. */
 int
-sp_route_reads_body(const proxy_map_ent_t *ent)
+sp_route_reads_body(proxy_map_ent_t *ent, const char *host, const char *path)
 {
   const sp_pool_index_t *ix = sp_pool_index(ent);
+  proxy_epval_t *p;
+  uint32_t readers = 0;
 
-  if (!ix || ix->n == 0 || l7_policy_on(ent)) {
-    return 1;
+  if (!ix || ix->n == ix->n_model_ai || l7_policy_on(ent)) {
+    return 1;                          /* no pool, or each reads by its rule: no walk */
   }
-  for (uint32_t i = 0; i < ix->n; i++) {
-    const proxy_epval_t *p = ix->order[i];
+  if (!path || !path[0])
+    path = "/";                        /* as the lookup takes it */
+  for (uint32_t i = 0; i < ix->n; i++)
+    readers += sp_pool_reads_body(ix->order[i]);
+  if (readers == 0 || readers == ix->n)
+    return readers != 0;
+  if (!host)
+    sp_route_hostless(ent, "", &p);
+  else
+    p = find_endpoint_lpm(ent, host, path, "");
+  if (!p || sp_pool_reads_body(p))
+    return 1;
+  for (uint32_t i = 0; host && i < ix->n; i++) {
+    const char *key = ix->order[i]->ephash_key, *model = sp_pool_key_model(ix->order[i]);
+    size_t hl = strcspn(key, "|");
 
-    if (sp_pool_key_model(p)[0] != '\0' || p->ai_gw_mode ||
-        p->pd_disagg_enabled || p->mcp_stateless || p->epp_mode ||
-        p->kv_exact_mode || sp_radix_active(p) || p->session_header_enabled ||
-        p->select == PROXY_SEL_CHWBL || p->select == PROXY_SEL_GPU_AWARE ||
-        p->select == PROXY_SEL_WRR_HASH) {
+    if (strchr(model, '|'))
+      return 1;                        /* its path or its model holds '|': not told apart */
+    /* A key's own host or path that is not the request's: no lookup for it. */
+    if (!model[0] || strncmp(path, key + hl + 1, strcspn(key + hl + 1, "|")) != 0 ||
+        (hl && key[0] != '*' && !memchr(key, ':', hl) && (strncasecmp(host, key, hl) || host[hl])))
+      continue;
+    if (find_endpoint_lpm(ent, host, path, model) == ix->order[i])
       return 1;
-    }
   }
   return 0;
 }
