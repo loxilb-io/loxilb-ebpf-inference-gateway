@@ -1391,6 +1391,13 @@ test_heldconn: test_held_conn
 	./test_held_conn
 	python3 -B test_held_conn_wiring.py
 
+# A listening socket that cannot be set up is closed once, by the function that
+# opened it: proxy_sock_init and proxy_server_setup from the source, each step
+# made to fail, with a negative control per side (ASan + UBSan).
+.PHONY: test_sockinit
+test_sockinit: sockproxy_conn.c test_sock_init_close.py
+	CC="$(CC)" python3 -B test_sock_init_close.py
+
 # A request's header block is edited once and a body read never: the per-read
 # answer of the request framer (sockproxy_creq_block.h) and the header edits
 # (sockproxy_h1_hdr.h), driven by the real llhttp framer over reads cut the

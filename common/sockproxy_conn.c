@@ -586,6 +586,7 @@ proxy_sock_set_opts(int fd, uint8_t protocol)
   }
 }
 
+/* Leaves fd open on a failure: the caller opened it and closes it. */
 static int
 proxy_server_setup(int fd, uint32_t server, uint16_t port, uint8_t protocol)
 {
@@ -601,7 +602,6 @@ proxy_server_setup(int fd, uint32_t server, uint16_t port, uint8_t protocol)
     im.sinit_max_attempts = 4;
     rc = setsockopt(fd, IPPROTO_SCTP, SCTP_INITMSG, &im, sizeof(im));
     if (rc < 0) {
-      close(fd);
       return -1;
     }
   }
@@ -609,7 +609,6 @@ proxy_server_setup(int fd, uint32_t server, uint16_t port, uint8_t protocol)
 
   rc = setsockopt(fd, SOL_SOCKET,  SO_REUSEADDR, (char *)&on, sizeof(on));
   if (rc < 0) {
-    close(fd);
     return -1;
   }
 
@@ -630,7 +629,6 @@ proxy_server_setup(int fd, uint32_t server, uint16_t port, uint8_t protocol)
   rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
   if (rc < 0) {
     log_error("bind failed %s", strerror(errno));
-    close(fd);
     return -1; 
   }
 
@@ -640,7 +638,6 @@ proxy_server_setup(int fd, uint32_t server, uint16_t port, uint8_t protocol)
   rc = listen(fd, SOMAXCONN);
   if (rc < 0) {
     log_error("listen failed %s", strerror(errno));
-    close(fd);
     return -1;
   }
 

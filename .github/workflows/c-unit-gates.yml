@@ -312,6 +312,9 @@ jobs:
       - name: A client connection whose pool is gone is routed afresh or ended (ASan + UBSan)
         run: make -C common test_heldconn
 
+      - name: A listening socket that cannot be set up is closed once (from the source, ASan + UBSan)
+        run: make -C common test_sockinit
+
       - name: UC-5 terminal admission framing (exact length, split input, overflow rejection)
         run: make -C common test_admit
 
