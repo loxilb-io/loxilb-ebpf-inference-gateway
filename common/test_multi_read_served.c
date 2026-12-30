@@ -171,6 +171,8 @@ backend_conn(void *arg)
     n += (size_t)r;
     while ((len = one_request(b, n, &head)) > 0) {
       static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+      if (memmem(b, head, "X-Slow:", 7))
+        usleep(600000);
       if (send(fd, ok, sizeof(ok) - 1, MSG_NOSIGNAL) < 0)
         break;
       memmove(b, b + len, n - len);
@@ -708,6 +710,73 @@ one_a_read(uint16_t port, const char *rule, const char *cred)
 #undef NAME
 }
 
+/* A later read of a kept connection whose requests are none of them sent yet:
+ * no answer is owed to the ones before the last. `cred` is the credential
+ * line. */
+#define BODY_N "{\"model\":\"n\",\"max_tokens\":8,\"prompt\":\"hi\"}"
+#define POST_N(h) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n" \
+                "Content-Type: application/json\r\nContent-Length: 42\r\n" h "\r\n" BODY_N
+static void
+unsent(uint16_t port, const char *rule, const char *cred)
+{
+  static char m[512], n[512], get[256], two_hosts[512], sent[1536], name[160];
+  int fd;
+
+  snprintf(m, sizeof(m), "%s%s\r\n%s", "POST /v1/completions HTTP/1.1\r\nHost: h\r\n"
+           "Content-Type: application/json\r\nContent-Length: 42\r\n", cred, BODY);
+  snprintf(n, sizeof(n), "%s%s\r\n%s", "POST /v1/completions HTTP/1.1\r\nHost: h\r\n"
+           "Content-Type: application/json\r\nContent-Length: 42\r\n", cred, BODY_N);
+  snprintf(get, sizeof(get), "GET /v1/models HTTP/1.1\r\nHost: h\r\n%s\r\n", cred);
+  snprintf(two_hosts, sizeof(two_hosts), "GET /v1/models HTTP/1.1\r\nHost: h\r\nHost: i\r\n%s\r\n", cred);
+#define NAME(what) (snprintf(name, sizeof(name), "%s, kept connection, %s", rule, what), name)
+#define KEPT(what, a, b, bodies) do {                                       \
+    fd = dial(port);                                                        \
+    forget();                                                               \
+    put(fd, m);                                                             \
+    served_on(fd, NAME("the first request"), 1, 0, 0, BODY);                \
+    forget();                                                               \
+    snprintf(sent, sizeof(sent), "%s%s", a, b);                             \
+    put(fd, sent);                                                          \
+    served_on(fd, NAME(what), 2, 0, 0, bodies);                             \
+    close(fd);                                                              \
+  } while (0)
+  KEPT("two of one model in a read", m, m, BODY BODY);
+  KEPT("two in a read, the last names another model", m, n, BODY BODY_N);
+  KEPT("two in a read, the last a GET", m, get, BODY);
+  fd = dial(port);
+  forget();
+  put(fd, m);
+  served_on(fd, NAME("the first request"), 1, 0, 0, BODY);
+  snprintf(sent, sizeof(sent), "%s%s", m, two_hosts);
+  refused_on(fd, NAME("a request and one with a second Host in a read: the 400"), sent, NULL, "400");
+#undef KEPT
+#undef NAME
+}
+
+/* The same with an answer that is owed: the read behind it is not relayed,
+ * nothing is written into that answer and the connection ends. `want`: the
+ * owed answer, or nothing where the connection ends at once and cuts it. */
+static void
+unsent_behind_owed(uint16_t port, const char *name, const char *sent, const char *want)
+{
+  char st[64], what[160];
+  int fd = dial(port), eof, reqs, k, same;
+
+  forget();
+  put(fd, POST(""));
+  served_on(fd, "with sse_mode, kept connection, the first request", 1, 0, 0, BODY);
+  forget();
+  put(fd, POST("X-Slow: 1\r\n"));
+  usleep(200000);
+  put(fd, sent);
+  answers(fd, 2, st, sizeof(st), &eof);
+  close(fd);
+  backend_saw(&reqs, "X-Api-Key:", &k, BODY, &same);
+  snprintf(what, sizeof(what), "answers '%s' (want '%s') %s, %d requests at the backend (want 1)",
+           st, want, eof ? "closed" : "STILL OPEN", reqs);
+  row(!strcmp(st, want) && eof && reqs == 1 && same, name, what);
+}
+
 int
 main(void)
 {
@@ -847,6 +916,13 @@ main(void)
   shapes(disabled, "disabled", 0, 0, 0);
   shapes(disabled_sse, "disabled with sse_mode", 0, 1, 0);
   shapes(required, "required", 0, 1, 1);
+  unsent(none_sse, "with sse_mode", "");
+  unsent(disabled_sse, "disabled with sse_mode", KEY);
+  unsent(required, "required", KEY);
+  unsent_behind_owed(none_sse, "with sse_mode, one that names another model behind an owed answer", POST_N(""), "200 ");
+  unsent_behind_owed(none_sse, "with sse_mode, two in a read behind an owed answer", POST("") POST_N(""), "200 ");
+  unsent_behind_owed(none_sse, "with sse_mode, one with a second Host behind an owed answer",
+                     "GET /v1/models HTTP/1.1\r\nHost: h\r\nHost: i\r\n\r\n", "");
   /* The control: nothing is declared, so api_key_auth plays no part. */
   cut_last_body(none_sse, "not declared, with sse_mode", 0);
 
