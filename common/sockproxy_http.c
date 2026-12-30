@@ -12544,22 +12544,40 @@ static int sp_l7_end_owed(proxy_fd_ent_t *pfe, uint32_t fwd);
  * caller, rather than in sockproxy_ep.h. */
 int sp_route_keepalive_moves(proxy_fd_ent_t *pfe, proxy_map_ent_t *node);
 
-/* Whether a read carrying more than one request is refused on this listener:
- * one with an L7 policy, or, before a protocol switch, one whose rules route
- * each request by its host, path or model, or a prefill/decode rule that
- * declares api_key_auth (sp_pd_multi_read). On any other rule each request
- * of the read is checked on its own before the read is forwarded. The first
- * rule's declaration is the listener's: with a second rule the listener
- * routes by request. */
+/* Whether a rule that declares api_key_auth takes one request a read. A read
+ * with several requests is served only where no header is set or removed by a
+ * single request's verdict. Whoever adds such a header edit adds its term
+ * here, or applies the edit to every head of the read. The terms: a
+ * prefill/decode rule (sp_pd_multi_read), a rule that takes a JWT, one that
+ * forwards network identity, one with fc_llmd_headers on, and an AI-gateway
+ * rule while the class stage is on. A rule that declares nothing is not
+ * asked. */
 static int
-sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
+sp_rule_one_request_a_read(proxy_map_ent_t *node)
 {
   const proxy_epval_t *pool0 = sp_pool_first(node);
 
+  if (!pool0 || !ai_security_should_strip_api_key(pool0->apikey_auth))
+    return 0;
+  return pool0->pd_disagg_enabled ||
+         pool0->apikey_auth == 3 || pool0->apikey_auth == 4 ||
+         proxy_svc_forwards_netid(node) ||
+         pool0->fc.cfg.llmd_headers ||
+         (pool0->ai_gw_mode && ai_gw_class_on());
+}
+
+/* Whether a read carrying more than one request is refused on this listener:
+ * one with an L7 policy, or, before a protocol switch, one whose rules route
+ * each request by its host, path or model, or one whose rule takes one
+ * request a read. On any other rule each request of the read is checked on
+ * its own before the read is forwarded. The first rule's declaration is the
+ * listener's: with a second rule the listener routes by request. */
+static int
+sp_multi_read_refused(proxy_map_ent_t *node, int h1_switched)
+{
   return l7_policy_on(node) ||
          (!h1_switched && (sp_listener_routes_by_request(node) ||
-                           (pool0 && pool0->pd_disagg_enabled &&
-                            ai_security_should_strip_api_key(pool0->apikey_auth))));
+                           sp_rule_one_request_a_read(node)));
 }
 
 /* A request head the gateway does not read as sent (a header name longer
@@ -16155,10 +16173,10 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
           return -1;
         }
         /* On a listener with an L7 policy, one whose rules route each
-         * request by its host, path or model, or a prefill/decode one that
-         * declares api_key_auth, a read carrying more than one request is
-         * refused the same way: the parse phase would route and decide it by
-         * its last request. */
+         * request by its host, path or model, or one whose rule takes one
+         * request a read, a read carrying more than one is refused the same
+         * way: the parse phase would route and decide it by its last
+         * request. */
         if (pfe->head && ka_read_multi(pfe->creq_blk.rd_msgs, pfe->creq_blk.at_start) &&
             sp_multi_read_refused((proxy_map_ent_t *)pfe->head, h1_switched)) {
           if (sp_h1_framing_refuse(pfe, CREQ_REFUSE, ferr, fwd_before) > 0)

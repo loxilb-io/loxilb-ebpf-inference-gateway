@@ -6,7 +6,10 @@
  * The proxy itself runs here (proxy_main, proxy_add_entry): its framer, gate,
  * header edits and relay, over loopback sockets, with one rule and no host,
  * path or model per listener. Only the credential store and the token quota
- * are stand-ins. The backend records every byte that reaches it. */
+ * are stand-ins. The backend records every byte that reaches it.
+ *
+ * Which rules serve such a read and which refuse it: sp_rule_one_request_a_read
+ * in sockproxy_http.c. */
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -24,6 +27,8 @@
 #include "sockproxy_internal.h"
 #include "sockproxy_notifier.h"
 #include "sockproxy_ai_gw.h"
+#include "sockproxy_ai_admit.h"
+#include "sockproxy_fc.h"
 #include "log.h"
 
 /* ---- the credential store and the quota --------------------------------- */
@@ -71,6 +76,7 @@ llb_ai_validate_bearer(char *bearer, char *model, char *profile, int flags,
   (void)model; (void)profile; (void)flags;
   if (!strcmp(bearer, "token")) {
     strcpy(res->tenant_id, "tenant-1");
+    res->auth_flags = AI_GW_AUTHF_STRIP_AUTHZ;   /* a profile's default */
     return 0;
   }
   res->decision = 1;
@@ -208,9 +214,9 @@ bound_socket(uint16_t *port)
 
 /* api_key_auth: 0 not declared, 1 required, 2 disabled, 3 jwt,
  * 4 apikey-or-jwt. sse is the rule's sse_mode; ai_gw_mode as the rule's
- * conversion derives it. */
+ * conversion derives it; llmd is its fc_llmd_headers. */
 static uint16_t
-listener(int policy, int sse, uint16_t be_port)
+listener_llmd(int policy, int sse, int llmd, uint16_t be_port)
 {
   static uint32_t id;
   proxy_arg_t *arg = calloc(1, sizeof(*arg));
@@ -226,8 +232,32 @@ listener(int policy, int sse, uint16_t be_port)
   arg->apikey_auth = (uint8_t)policy;
   arg->sse_mode = (uint8_t)sse;
   arg->ai_gw_mode = sse || (policy != 0 && policy != 2);
+  arg->fc_llmd_headers = llmd ? FC_RULE_SWITCH_ON : FC_RULE_SWITCH_INHERIT;
   assert(proxy_add_entry(&key, arg) == 0);
   return key.xport;
+}
+
+static uint16_t
+listener(int policy, int sse, uint16_t be_port)
+{
+  return listener_llmd(policy, sse, 0, be_port);
+}
+
+/* A network-identity binding that forwards identity names these services. */
+static void
+forward_identity(const uint16_t *ports, int n)
+{
+  static char ident[4][64];
+  const char *list[4];
+  uint8_t flags[4];
+
+  assert(n <= 4);
+  for (int i = 0; i < n; i++) {
+    ai_gw_svc_ident(htonl(INADDR_LOOPBACK), ports[i], ident[i], sizeof(ident[i]));
+    list[i] = ident[i];
+    flags[i] = AI_GW_NETID_BOUND | AI_GW_NETID_FWD;
+  }
+  ai_gw_netid_bound_set(list, flags, n, 0);
 }
 
 /* ---- the client --------------------------------------------------------- */
@@ -394,24 +424,27 @@ claims_settle(void)
   return claims_open();
 }
 
-/* One answer `code` (none when it is ""), the connection ended, no byte at the backend, and no
- * token claim left open. `rest`, if any, is sent as a second read. */
-static void
-refused(uint16_t port, const char *name, const char *sent, const char *rest,
-        const char *code)
+static size_t
+backend_bytes(void)
 {
-  char st[64], what[160];
-  int fd, eof, c0, open = claims_settle();
-  size_t at_backend;
+  size_t n;
 
-  if (open) {
-    snprintf(what, sizeof(what), "not run: %d token claims of earlier rows are still open", open);
-    row(0, name, what);
-    return;
-  }
-  c0 = claims;
-  fd = dial(port);
-  forget();
+  pthread_mutex_lock(&seen_lock);
+  n = seen_len;
+  pthread_mutex_unlock(&seen_lock);
+  return n;
+}
+
+/* On an open connection: one answer `code` (none when it is ""), the
+ * connection ended, no byte more at the backend, and no token claim left
+ * open. `rest`, if any, is sent as a second read. */
+static void
+refused_on(int fd, const char *name, const char *sent, const char *rest, const char *code)
+{
+  char st[64], what[200];
+  int eof, open, c0 = claims;
+  size_t before = backend_bytes(), more;
+
   put(fd, sent);
   if (rest) {
     usleep(100000);
@@ -421,13 +454,28 @@ refused(uint16_t port, const char *name, const char *sent, const char *rest,
   close(fd);
   usleep(50000);
   open = claims_settle();
-  pthread_mutex_lock(&seen_lock);
-  at_backend = seen_len;
-  pthread_mutex_unlock(&seen_lock);
+  more = backend_bytes() - before;
   snprintf(what, sizeof(what), "answer %s(want %s) %s, %zu bytes at the backend, "
            "%d of %d token claims left open", st, code,
-           eof ? "closed" : "STILL OPEN", at_backend, open, claims - c0);
-  row(!strncmp(st, code, 3) && strlen(st) == (*code ? 4 : 0) && eof && !at_backend && !open, name, what);
+           eof ? "closed" : "STILL OPEN", more, open, claims - c0);
+  row(!strncmp(st, code, 3) && strlen(st) == (*code ? 4 : 0) && eof && !more && !open, name, what);
+}
+
+/* The same as a connection's first read. */
+static void
+refused(uint16_t port, const char *name, const char *sent, const char *rest,
+        const char *code)
+{
+  char what[160];
+  int open = claims_settle();
+
+  if (open) {
+    snprintf(what, sizeof(what), "not run: %d token claims of earlier rows are still open", open);
+    row(0, name, what);
+    return;
+  }
+  forget();
+  refused_on(dial(port), name, sent, rest, code);
 }
 
 #define BODY "{\"model\":\"m\",\"max_tokens\":8,\"prompt\":\"hi\"}"
@@ -550,10 +598,12 @@ shapes(uint16_t port, const char *rule, int keys, int ai)
 
 /* A request whose body is relayed as it comes, then the end of that body and
  * the next request in one read: the first is at the backend already, the
- * second is checked and stripped on its own. `first` and `next` are the
+ * second is checked and stripped on its own, or, on a rule that takes one
+ * request a read (code), the read is refused. `first` and `next` are the
  * credential lines. */
 static void
-after_stream(uint16_t port, int kind, const char *first, const char *next, const char *what)
+after_stream(uint16_t port, const char *rule, int kind, const char *first, const char *next,
+             const char *what, const char *code)
 {
   static const char *const kinds[] = { "text by length", "chunked text", "chunked JSON" };
   static char body[100400], start[1024], tail[2048], name[160];
@@ -587,17 +637,46 @@ after_stream(uint16_t port, int kind, const char *first, const char *next, const
   usleep(300000);
   assert(snprintf(tail, sizeof(tail), "%sGET /v1/models HTTP/1.1\r\nHost: h\r\n%s\r\n",
                   body + cut, next) < (int)sizeof(tail));
+  snprintf(name, sizeof(name), "%s, the end of a streamed body (%s), then the next: %s",
+           rule, kinds[kind], what);
+  if (code) {
+    refused_on(fd, name, tail, NULL, code);
+    return;
+  }
   put(fd, tail);
-  snprintf(name, sizeof(name), "required, the end of a streamed body (%s), then the next: %s",
-           kinds[kind], what);
   served_on(fd, name, 2, 0, 0, body);
   close(fd);
+}
+
+/* A rule that takes one request a read: one is served, more are refused.
+ * `cred` is the credential line. */
+static void
+one_a_read(uint16_t port, const char *rule, const char *cred)
+{
+  static char one[512], two[1024], name[160];
+  int fd;
+
+  assert(snprintf(one, sizeof(one), "GET /v1/models HTTP/1.1\r\nHost: h\r\n%s\r\n", cred) <
+         (int)sizeof(one));
+  assert(snprintf(two, sizeof(two), "%s%s", one, one) < (int)sizeof(two));
+#define NAME(what) (snprintf(name, sizeof(name), "%s: %s", rule, what), name)
+  served(port, NAME("one request"), one, 1, 0, 0, "");
+  refused(port, NAME("two requests in one read: refused"), two, NULL, "400");
+  fd = dial(port);
+  forget();
+  put(fd, one);
+  served_on(fd, NAME("kept connection, first request"), 1, 0, 0, "");
+  forget();
+  put(fd, one);
+  served_on(fd, NAME("kept connection, the next in its own read"), 1, 0, 0, "");
+  refused_on(fd, NAME("kept connection, two requests in a later read: refused"), two, NULL, "400");
+#undef NAME
 }
 
 int
 main(void)
 {
-  uint16_t be_port, none, required, disabled, disabled_sse, none_sse, jwt, either;
+  uint16_t be_port, none, required, disabled, disabled_sse, none_sse, jwt, either, fwd[2], llmd[2];
   int be = bound_socket(&be_port), fd;
   pthread_t t;
   static char many[8192];
@@ -615,6 +694,11 @@ main(void)
   either = listener(4, 0, be_port);
   disabled_sse = listener(2, 1, be_port);
   none_sse = listener(0, 1, be_port);
+  for (int i = 0; i < 2; i++) {
+    fwd[i] = listener(i + 1, 0, be_port);
+    llmd[i] = listener_llmd(i + 1, i, 1, be_port);
+  }
+  forward_identity(fwd, 2);
 
   /* One request a read: the controls. */
   served(required, "one request, X-Api-Key", POST(KEY), 1, 0, 0, BODY);
@@ -674,8 +758,24 @@ main(void)
   refused(required, "Bearer, and a later request whose body has arrived in part",
           POST(BEARER) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n"
           "Content-Type: application/json\r\nContent-Length: 42\r\n" KEY "\r\n{", NULL, "400");
-  served(jwt, "jwt, two tokens", POST(TOKEN) GET(TOKEN), 2, 0, 2, BODY);
-  served(either, "apikey-or-jwt, two keys", POST(KEY) GET(KEY), 2, 0, 0, BODY);
+  /* Rules that take one request a read. */
+  refused(jwt, "jwt, two tokens", POST(TOKEN) GET(TOKEN), NULL, "400");
+  refused(either, "apikey-or-jwt, two keys", POST(KEY) GET(KEY), NULL, "400");
+  one_a_read(jwt, "jwt", TOKEN);
+  one_a_read(either, "apikey-or-jwt, a token", TOKEN);
+  one_a_read(either, "apikey-or-jwt, a key", KEY);
+  for (int kind = 0; kind < 3; kind++) {
+    after_stream(jwt, "jwt", kind, TOKEN, TOKEN, "refused", "400");
+    after_stream(either, "apikey-or-jwt", kind, KEY, TOKEN, "refused", "400");
+  }
+  one_a_read(fwd[0], "required, network identity forwarded", KEY);
+  one_a_read(fwd[1], "disabled, network identity forwarded", KEY);
+  one_a_read(llmd[0], "required, fc_llmd_headers on", KEY);
+  one_a_read(llmd[1], "disabled with sse_mode, fc_llmd_headers on", KEY);
+  ai_gw_class_on_set(1);
+  one_a_read(required, "required, the class stage on", KEY);
+  one_a_read(disabled_sse, "disabled with sse_mode, the class stage on", KEY);
+  ai_gw_class_on_set(0);
 
   /* A later read of a kept connection. On this rule it is relayed. */
   fd = dial(disabled);
@@ -698,13 +798,13 @@ main(void)
   close(fd);
 
   for (int kind = 0; kind < 3; kind++) {
-    after_stream(required, kind, KEY, KEY, "X-Api-Key, X-Api-Key");
-    after_stream(required, kind, KEY, BEARER, "X-Api-Key, Bearer");
-    after_stream(required, kind, BEARER, KEY, "Bearer, X-Api-Key");
-    after_stream(required, kind, BEARER, BEARER, "Bearer, Bearer");
+    after_stream(required, "required", kind, KEY, KEY, "X-Api-Key, X-Api-Key", NULL);
+    after_stream(required, "required", kind, KEY, BEARER, "X-Api-Key, Bearer", NULL);
+    after_stream(required, "required", kind, BEARER, KEY, "Bearer, X-Api-Key", NULL);
+    after_stream(required, "required", kind, BEARER, BEARER, "Bearer, Bearer", NULL);
   }
 
-  /* What an undeclared rule serves, a declared one serves. */
+  /* What an undeclared rule serves, one with disabled or required serves. */
   shapes(none, "not declared", 1, 0);
   shapes(disabled, "disabled", 0, 0);
   shapes(disabled_sse, "disabled with sse_mode", 0, 1);
