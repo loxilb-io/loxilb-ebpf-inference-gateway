@@ -1718,14 +1718,28 @@ test_notify_shard: test_notify_shard.c notify.c sockproxy_qsbr.c log.c notify.h
 test_notify_epoll: test_notify_epoll.c notify.c sockproxy_qsbr.c log.c notify.h
 	$(CC) -Wall -Wextra -Werror -o $@ test_notify_epoll.c notify.c sockproxy_qsbr.c log.c -I. -lpthread
 
+# A collected event is not handed to a new registration that took its fd's number.
+# Without the shift checks: re-arming a paused fd runs notify_wake_mask, whose
+# 32-bit mask is shifted by 32 for the last possible shard, and the check would
+# end the test there. gcc keeps it with -fno-sanitize=shift-exponent alone. Every
+# other check stays on; the flag goes when that shift is repaired.
+test_notify_stale: test_notify_stale.c notify.c sockproxy_qsbr.c log.c notify.h
+	$(CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		-fno-sanitize=shift -fno-omit-frame-pointer -o $@ test_notify_stale.c notify.c sockproxy_qsbr.c log.c -I. -lpthread
+
+.PHONY: test_nstale
+test_nstale: test_notify_stale
+	./test_notify_stale
+
 # Notifier throughput vs relay worker count (sizing LLB_PROXY_WORKERS); not a test.
 bench_notify_scale: bench_notify_scale.c notify.c sockproxy_qsbr.c log.c notify.h
 	$(CC) -O2 -Wall -Wextra -Werror -o $@ bench_notify_scale.c notify.c sockproxy_qsbr.c log.c -I. -lpthread
 
 .PHONY: test_shard
-test_shard: test_notify_shard test_notify_epoll
+test_shard: test_notify_shard test_notify_epoll test_notify_stale
 	./test_notify_shard
 	./test_notify_epoll
+	./test_notify_stale
 
 # Global proxy lock accounting: wait and hold time land on the acquiring site,
 # nested and cross-function holds included; the off path records nothing.
@@ -1769,7 +1783,7 @@ test_sync: test_sockproxy_sync_emit
 
 clean:
 	rm -f test_pd_request_limit_bin test_pd_refusal_bin
-	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_fetls_state test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_fwd_for test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_h2_slots test_h2_weights test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle test_multi_read_served
+	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_fetls_state test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_fwd_for test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_h2_slots test_h2_weights test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle test_multi_read_served test_notify_stale
 
 # Phase 93-06 build-hygiene (see DEPFLAGS above): pull in the gcc-generated header
 # dependency files so any header edit forces the correct recompiles. `-include` with

@@ -79,6 +79,8 @@ typedef struct notify_ent {
    * and restored by notify_rearm_paused. Reset with the registration. */
   uint8_t paused;
   uint32_t paused_events;
+  /* Which registration this is (reg_seq). gen cannot say: it counts per shell. */
+  uint32_t reg;
 } notify_ent_t;
 
 #define NOTI_LOCK(C) pthread_rwlock_wrlock(&(C)->lock)
@@ -125,6 +127,7 @@ typedef struct notify_ctx {
   pthread_rwlock_t lock;
   notify_ent_t earr[MAX_NOTIFY_FDS];
   int n_fds;
+  uint32_t reg_seq;   /* registrations made so far, under the lock */
   int thr_sel;
   int n_thrs;
   /* The listener shard. Listening sockets are polled by a worker of their
@@ -163,15 +166,16 @@ notify_conv2poll_events(notify_type_t type)
 
 /* One epoll_ctl on a shard's instance. ADD/MOD carry the mask; DEL ignores
  * it. A DEL on a fd the kernel already dropped (closed before the delete)
- * answers EBADF/ENOENT and is not an error for the caller. */
+ * answers EBADF/ENOENT and is not an error for the caller. The event carries
+ * the registration's count above the fd: a number can be reused in a batch. */
 static int
-notify_ep_ctl(notify_poll_ctx_t *pctx, int op, int fd, uint32_t events)
+notify_ep_ctl(notify_poll_ctx_t *pctx, int op, int fd, uint32_t reg, uint32_t events)
 {
   struct epoll_event ev;
 
   memset(&ev, 0, sizeof(ev));
   ev.events = events;
-  ev.data.fd = fd;
+  ev.data.u64 = (uint64_t)reg << 32 | (uint32_t)fd;
   if (pctx->epfd < 0) {
     return -EBADF;
   }
@@ -412,7 +416,7 @@ __notify_add_ent(void *ctx, int fd, notify_type_t type, void *priv, uint64_t gen
       if (ent->paused) {
         ent->paused_events = events;   /* applied when it is re-armed */
       } else if (ent->events != events) {
-        rc = notify_ep_ctl(pctx, EPOLL_CTL_MOD, fd, events);
+        rc = notify_ep_ctl(pctx, EPOLL_CTL_MOD, fd, ent->reg, events);
         if (rc < 0) {
           NOTI_UNLOCK(nctx);
           log_error("notify:epoll_ctl(MOD):fd %d error %d", fd, rc);
@@ -451,7 +455,8 @@ __notify_add_ent(void *ctx, int fd, notify_type_t type, void *priv, uint64_t gen
     return -EINVAL;
   }
 
-  rc = notify_ep_ctl(pctx, EPOLL_CTL_ADD, fd, events);
+  ent->reg = ++nctx->reg_seq;
+  rc = notify_ep_ctl(pctx, EPOLL_CTL_ADD, fd, ent->reg, events);
   if (rc < 0) {
     NOTI_UNLOCK(nctx);
     log_error("notify:epoll_ctl(ADD):fd %d error %d", fd, rc);
@@ -542,7 +547,7 @@ notify_forget_pause(notify_ctx_t *nctx, notify_ent_t *ent)
 }
 
 int
-__notify_delete_ent(void *ctx, int fd, uint64_t gen, int check_gen)
+__notify_delete_ent(void *ctx, int fd, uint32_t reg, int check_reg)
 {
   notify_ctx_t *nctx = ctx;
   notify_ent_t *ent;
@@ -563,10 +568,10 @@ __notify_delete_ent(void *ctx, int fd, uint64_t gen, int check_gen)
     return -ENOENT;
   }
   /* The event that asked for this delete was captured against a registration
-   * (fd, gen). If the fd has since been closed and re-registered by a newer
+   * (fd, reg). If the fd has since been closed and re-registered by a newer
    * connection, that registration is not ours to destroy (under connection
    * churn fd numbers are reused within the same poll round). */
-  if (check_gen && ent->gen != gen) {
+  if (check_reg && ent->reg != reg) {
     NOTI_UNLOCK(nctx);
     return -ESTALE;
   }
@@ -588,7 +593,7 @@ __notify_delete_ent(void *ctx, int fd, uint64_t gen, int check_gen)
 
   pctx = &nctx->poll_ctx[tslot];
   /* A fd closed before its delete was dropped by the kernel already. */
-  (void)notify_ep_ctl(pctx, EPOLL_CTL_DEL, fd, 0);
+  (void)notify_ep_ctl(pctx, EPOLL_CTL_DEL, fd, 0, 0);
 
   nctx->n_fds--;
   pctx->n_pfds--;
@@ -614,9 +619,9 @@ notify_delete_ent__(void *ctx, int fd)
 
 /* delete only the registration the event was captured against */
 static int
-notify_delete_ent_gen__(void *ctx, int fd, uint64_t gen)
+notify_delete_ent_reg__(void *ctx, int fd, uint32_t reg)
 {
-  return __notify_delete_ent(ctx, fd, gen, 1);
+  return __notify_delete_ent(ctx, fd, reg, 1);
 }
 
 #ifdef HAVE_NOTIFY_EVICT
@@ -739,7 +744,7 @@ notify_deregister_ent(void *ctx, int fd)
   notify_forget_pause(nctx, ent);
 
   pctx = &nctx->poll_ctx[tslot];
-  (void)notify_ep_ctl(pctx, EPOLL_CTL_DEL, fd, 0);
+  (void)notify_ep_ctl(pctx, EPOLL_CTL_DEL, fd, 0, 0);
 
   nctx->n_fds--;
   pctx->n_pfds--;
@@ -781,7 +786,7 @@ notify_disarm_ent(void *ctx, int fd)
   /* An empty mask keeps the fd in the interest list; EPOLLHUP/EPOLLERR are
    * still reported for it, as POLLHUP/POLLERR were. */
   if (ent->events != 0) {
-    (void)notify_ep_ctl(pctx, EPOLL_CTL_MOD, fd, 0);
+    (void)notify_ep_ctl(pctx, EPOLL_CTL_MOD, fd, ent->reg, 0);
     ent->events = 0;
   }
   NOTI_UNLOCK(nctx);
@@ -817,7 +822,7 @@ notify_rearm_locked(notify_ctx_t *nctx, unsigned *mask)
       continue;   /* released (and maybe registered again) since its pause */
     }
     (void)notify_ep_ctl(&nctx->poll_ctx[ent->thr_id], EPOLL_CTL_MOD,
-                        ent->fd, ent->paused_events);
+                        ent->fd, ent->reg, ent->paused_events);
     ent->events = ent->paused_events;
     ent->paused = 0;
     atomic_fetch_sub(&nctx->n_paused, 1);
@@ -873,7 +878,7 @@ notify_pause_ent(void *ctx, int fd, int (*gate)(void))
     }
   }
   ent->paused_events = ent->events;
-  (void)notify_ep_ctl(&nctx->poll_ctx[ent->thr_id], EPOLL_CTL_MOD, fd, 0);
+  (void)notify_ep_ctl(&nctx->poll_ctx[ent->thr_id], EPOLL_CTL_MOD, fd, ent->reg, 0);
   ent->events = 0;
   ent->paused = 1;
   nctx->paused_fds[nctx->n_paused_fds++] = fd;
@@ -1023,7 +1028,7 @@ notify_run(void *ctx, int thread)
       /* It has NO earr[] entry (not a relayed fd) — the dispatch below
        * special-cases wake_fd before the earr lookup. */
       if (pctx->n_pfds < MAX_NOTIFY_POLL_FDS &&
-          notify_ep_ctl(pctx, EPOLL_CTL_ADD, wfd, EPOLLIN) == 0) {
+          notify_ep_ctl(pctx, EPOLL_CTL_ADD, wfd, 0, EPOLLIN) == 0) {
         pctx->wake_fd = wfd;
         pctx->n_pfds++;
       } else {
@@ -1074,7 +1079,7 @@ notify_run(void *ctx, int thread)
         if (efd > 0 && efd < MAX_NOTIFY_FDS &&
             nctx->earr[efd].fd == efd && nctx->earr[efd].evict) {
           evs[n_evs].events = EPOLLERR;
-          evs[n_evs].data.fd = efd;
+          evs[n_evs].data.u64 = (uint64_t)nctx->earr[efd].reg << 32 | (uint32_t)efd;
           n_evs++;
           evict = 1;
         }
@@ -1089,7 +1094,8 @@ notify_run(void *ctx, int thread)
     }
 
     for (i = 0 ; i < n_evs; i++) {
-      int fd = evs[i].data.fd;
+      int fd = (int)(uint32_t)evs[i].data.u64;
+      uint32_t reg = evs[i].data.u64 >> 32;
       notify_type_t type = notify_conv4mpoll_events(evs[i].events);
       if (type == 0) {
         continue;
@@ -1115,9 +1121,10 @@ notify_run(void *ctx, int thread)
        * the write side and wait for in-flight lookups, as before. */
       NOTI_RDLOCK(nctx);
       ent = &nctx->earr[fd];
-      if (ent->fd <= 0) {
+      if (ent->fd <= 0 || ent->reg != reg) {
         /* Released after this batch was collected (its delete already
-         * removed it from the epoll set): nothing to dispatch. */
+         * removed it from the epoll set), its number perhaps registered
+         * again: nothing to dispatch. */
         NOTI_UNLOCK(nctx);
         log_trace("notify:epoll:ent fd %d released", fd);
         continue;
@@ -1141,7 +1148,7 @@ notify_run(void *ctx, int thread)
 
       if (type & (NOTI_TYPE_HUP|NOTI_TYPE_ERROR)) {
         //log_trace("notify:hup %d", fd);
-        notify_delete_ent_gen__(nctx, fd, gen);   /* only the registration this event belongs to */
+        notify_delete_ent_reg__(nctx, fd, reg);   /* only the registration this event belongs to */
       }
       nproc++;
     }
