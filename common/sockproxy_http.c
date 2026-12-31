@@ -3554,8 +3554,10 @@ proxy_frontend_ctx_build(const proxy_ent_t *key, proxy_arg_t *arg)
     return NULL;
   }
 
-  if (proxy_ssl_cfg_opts(ssl_ctx,
-        strcmp(arg->host_url, "") ? arg->host_url : NULL, 0)) {
+  // The listener's own certificate, when there is a file for one. A listener
+  // with none serves the names of the SNI store only (proxy_ssl_cfg_listener).
+  if (proxy_ssl_cfg_listener(ssl_ctx,
+        strcmp(arg->host_url, "") ? arg->host_url : NULL)) {
     log_error("[LB Rule] Failed to load SSL certificates for hostname: '%s'",
               strcmp(arg->host_url, "") ? arg->host_url : "(default)");
     proxy_frontend_ctx_drop(ssl_ctx);

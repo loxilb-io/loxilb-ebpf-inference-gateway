@@ -1019,10 +1019,18 @@ l7_policy_on(const proxy_map_ent_t *ent)
  *   - During TLS handshake, SNI callback looks up certificate by requested hostname
  *   - Multiple proxies can share the same certificate (e.g., api.example.com)
  */
+// max length of an opaque certId management token.
+// proxy_arg references heavy backend TLS material by this short id instead of
+// inline path strings (768 bytes reclaimed). 64 fits the token
+// format (alphanumeric handle) with NUL terminator headroom. Defined here (ahead
+// of ssl_cert_entry, cert_id_entry and proxy_arg, which embed certId[CERTID_MAX]).
+#define CERTID_MAX 64
 typedef struct ssl_cert_entry {
   char hostname[256];          // Hostname (e.g., "api.example.com")
   char cert_path[256];         // Certificate path (e.g., "/opt/loxilb/cert/hostname" or custom path)
-  void *ssl_ctx;              // Dedicated SSL context for this hostname (SSL_CTX*)
+  char owner[CERTID_MAX];      // The certId that holds this name; "" when the SNI API registered it
+  uint8_t wild_labels;         // A "*." name: 1 stands for one label or more (a name given with a certId), 0 for exactly one
+  void *ssl_ctx;              // SSL context for this hostname (SSL_CTX*); the names of one certId share one, each with a reference of its own
   int ref_count;              // Reference count (how many proxies use this cert)
   time_t loaded_ts;           // When certificate was loaded
   UT_hash_handle hh;          // uthash handle for global hash table
@@ -1032,23 +1040,19 @@ typedef struct ssl_cert_entry {
 // handle for TLS material, LAYERED OVER the hostname-keyed SNI store above. The
 // SNI callback still SELECTS by hostname at handshake (selection path unchanged,
 // ); certId is purely the upload/rotate/delete handle. On register, the
-// material is persisted to a managed dir (/etc/loxilb/certs/<certId>/),
-// hostnames are auto-derived from the cert SAN/CN, and EACH derived
-// hostname is registered into the SNI store via the EXISTING
-// proxy_add_sni_certificate (no new SNI loader). The certId is also referenced by
+// material is persisted to a managed dir (/etc/loxilb/certs/<certId>/). The
+// names it serves are the ones given with it, or, when none are given, the
+// leaf's SAN-DNS names (CN when it has none). Every name is an entry of the
+// SNI store that this certId owns: a name another certId or the SNI API holds
+// is not taken over. The certId is also referenced by
 // proxy_arg.backend_*_cert_id for backend re-encryption material.
-#define CERTID_MAX_HOSTNAMES 8
-// max length of an opaque certId management token.
-// proxy_arg references heavy backend TLS material by this short id instead of
-// inline path strings (768 bytes reclaimed). 64 fits the token
-// format (alphanumeric handle) with NUL terminator headroom. Defined here (ahead
-// of cert_id_entry and proxy_arg, both of which embed certId[CERTID_MAX]).
-#define CERTID_MAX 64
+#define CERTID_MAX_HOSTNAMES 100
 typedef struct cert_id_entry {
   char certId[CERTID_MAX];                          // opaque management handle (hash key)
   char dir_path[256];                               // managed dir, e.g. /etc/loxilb/certs/<certId>
-  char hostnames[CERTID_MAX_HOSTNAMES][256];        // auto-derived SAN/CN hostnames registered in the SNI store
-  int  n_hostnames;                                 // count of derived hostnames
+  char (*hostnames)[256];                           // the names it holds in the SNI store, as their keys (n_hostnames of them)
+  int  n_hostnames;                                 // count of those names (at most CERTID_MAX_HOSTNAMES)
+  int  names_given;                                 // 1: the names came with a request; 0: read from the leaf's SAN/CN
   time_t loaded_ts;                                 // last (re)load timestamp
   UT_hash_handle hh;                                // uthash handle for the certId map
 } cert_id_entry_t;
@@ -2867,7 +2871,8 @@ int proxy_main(sockmap_cb_t cb, peer_map_cb_t peer_map_cb,
 // SNI Certificate Management API (Global Certificate Store)
 // These manage certificates independently of loadbalancer rules
 int proxy_add_sni_certificate(const char *hostname, const char *cert_path);
-int proxy_remove_sni_certificate(const char *hostname);
+int proxy_remove_sni_certificate(const char *hostname);   // -EBUSY: a certId holds the name
+int proxy_sni_certificate_owner(const char *hostname, char *owner, size_t owner_sz);
 int proxy_list_sni_certificates(void (*callback)(const char *hostname, void *data),
                                 void *user_data);
 int proxy_list_sni_certificates_with_path(void (*callback)(const char *hostname, const char *cert_path, void *data),

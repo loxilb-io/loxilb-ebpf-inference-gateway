@@ -391,6 +391,76 @@ proxy_ssl_cfg_opts(SSL_CTX *ctx, const char *site_path, int mtls_en)
   return proxy_ssl_cfg_modes(ctx);
 }
 
+/* Whether path names a regular file (a link to one counts). A directory in
+ * its place does not: a container runtime makes one where a file that was to
+ * be mounted is missing. */
+static int
+ssl_path_is_file(const char *path)
+{
+  struct stat st;
+
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/* Load the pair in dir into ctx: server.crt (the full chain, leaf and
+ * intermediates, so that the intermediates go to the client) and server.key.
+ * Only this directory is read. Returns 0, or -EINVAL with the reason logged. */
+static int
+ssl_ctx_use_pair(SSL_CTX *ctx, const char *dir)
+{
+  char fpath[640];
+
+  snprintf(fpath, sizeof(fpath), "%s/%s", dir, "server.crt");
+  if (SSL_CTX_use_certificate_chain_file(ctx, fpath) <= 0) {
+    log_error("sockproxy: cert chain (%s) load failed - %s", fpath,
+              ERR_error_string(ERR_get_error(), NULL));
+    return -EINVAL;
+  }
+  snprintf(fpath, sizeof(fpath), "%s/%s", dir, "server.key");
+  if (SSL_CTX_use_PrivateKey_file(ctx, fpath, SSL_FILETYPE_PEM) <= 0) {
+    log_error("sockproxy: privkey (%s) load failed - %s", fpath,
+              ERR_error_string(ERR_get_error(), NULL));
+    return -EINVAL;
+  }
+  if (!SSL_CTX_check_private_key(ctx)) {
+    log_error("sockproxy: privkey mismatch with public certificate (%s)", dir);
+    return -EINVAL;
+  }
+  return 0;
+}
+
+int
+proxy_ssl_cfg_listener(SSL_CTX *ctx, const char *site_path)
+{
+  char dir[600];
+  char fpath[640];
+  int have = 0;
+
+  if (site_path && site_path[0] != '\0') {
+    /* An absolute site path is the directory itself (see proxy_ssl_cfg_opts). */
+    if (site_path[0] == '/')
+      snprintf(dir, sizeof(dir), "%s", site_path);
+    else
+      snprintf(dir, sizeof(dir), "%s/%s", PROXY_SSL_CERT_DIR, site_path);
+    snprintf(fpath, sizeof(fpath), "%s/%s", dir, "server.crt");
+    have = ssl_path_is_file(fpath);
+  }
+  if (!have) {
+    snprintf(dir, sizeof(dir), "%s", PROXY_SSL_CERT_DIR);
+    snprintf(fpath, sizeof(fpath), "%s/%s", dir, "server.crt");
+    have = ssl_path_is_file(fpath);
+  }
+  if (!have) {
+    log_info("sockproxy: no certificate file for the listener (host '%s'): it serves the names of the SNI store only",
+             site_path && site_path[0] != '\0' ? site_path : "(default)");
+    return proxy_ssl_cfg_modes(ctx);
+  }
+
+  if (ssl_ctx_use_pair(ctx, dir) != 0)
+    return -EINVAL;
+  return proxy_ssl_cfg_modes(ctx);
+}
+
 /**
  * proxy_client_ssl_ctx_init - Initialize client-side SSL context with mTLS support
  * @arg: Proxy configuration (includes backend mTLS settings), NULL for default config
@@ -519,42 +589,52 @@ sni_store_key(const char *name, char *out, size_t out_sz)
 }
 
 /*
- * The key a wildcard certificate for this name is stored under: the left-most
- * label replaced by "*" (RFC 6125 6.4.3). The wildcard stands for exactly one
- * label, so "*.example.com" serves "a.example.com" and neither "example.com"
- * nor "a.b.example.com". No key is formed over a single remaining label
- * ("*.com"). Returns 0, or -1 when the name has no wildcard key.
- */
-static int
-sni_wildcard_key(const char *key, char *out, size_t out_sz)
-{
-  const char *rest = strchr(key, '.');
-
-  if (!rest || rest == key || !strchr(rest + 1, '.'))
-    return -1;
-  if ((size_t)snprintf(out, out_sz, "*%s", rest) >= out_sz)
-    return -1;
-  return 0;
-}
-
-/*
- * The store entry that serves a client's SNI name: the entry for the name
- * itself, else the wildcard entry for its left-most label. A name with a "*"
- * in it is no host name and selects nothing. Called with global_cert_lock held.
+ * The store entry that serves a client's SNI name. The entry for the name
+ * itself comes first. Failing that, the labels come off the left one at a
+ * time and "*.<what is left>" is looked up each time, so the wildcard with the
+ * longest suffix is the one found.
+ *
+ * What a wildcard entry stands for depends on where its name came from:
+ *   - a name given with a certId (wild_labels): one label or more, so
+ *     "*.example.com" serves "a.example.com" and "a.b.example.com", and
+ *     "*.com" serves "example.com";
+ *   - a name read from a certificate, or registered by the SNI API: exactly
+ *     one label (RFC 6125 6.4.3), and never over a single remaining label
+ *     ("*.com" serves no one). Such an entry that does not serve the name is
+ *     passed over and the search goes on to the shorter suffixes.
+ * No wildcard serves its own suffix ("example.com").
+ *
+ * A name with a "*" in it, or with an empty label ahead of the suffix, is no
+ * host name and selects nothing. Called with global_cert_lock held.
  */
 static ssl_cert_entry_t *
 sni_store_find(const char *servername)
 {
   char key[sizeof(((ssl_cert_entry_t *)0)->hostname)];
-  char wild[sizeof(key)];
+  char wild[sizeof(key) + 1];
   ssl_cert_entry_t *entry = NULL;
+  const char *label = key;
+  const char *rest;
+  int stripped = 0;
 
   if (strchr(servername, '*') || sni_store_key(servername, key, sizeof(key)) != 0)
     return NULL;
   HASH_FIND_STR(proxy_struct->global_cert_map, key, entry);
-  if (!entry && sni_wildcard_key(key, wild, sizeof(wild)) == 0)
+  if (entry)
+    return entry;
+
+  while ((rest = strchr(label, '.')) != NULL) {
+    if (rest == label)
+      return NULL;
+    stripped++;
+    snprintf(wild, sizeof(wild), "*%s", rest);
     HASH_FIND_STR(proxy_struct->global_cert_map, wild, entry);
-  return entry;
+    if (entry && (entry->wild_labels ||
+                  (stripped == 1 && strchr(rest + 1, '.'))))
+      return entry;
+    label = rest + 1;
+  }
+  return NULL;
 }
 
 /**
@@ -562,8 +642,8 @@ sni_store_find(const char *servername)
  *
  * Called by OpenSSL during TLS handshake when client sends SNI extension.
  * Looks up certificate in GLOBAL certificate store (shared by all proxies):
- * the name itself first, then a wildcard for its left-most label, without
- * regard to case (sni_store_find).
+ * the name itself first, then the wildcard with the longest suffix that
+ * serves it, without regard to case (sni_store_find).
  *
  * @param ssl    OpenSSL SSL connection object
  * @param ad     TLS alert on fatal error
@@ -750,12 +830,14 @@ proxy_load_ssl_ctx_for_host(const char *host_url, int mtls_en)
  *                    wildcard for one left-most label ("*.example.com"). It is
  *                    stored in lower case (sni_store_key).
  * @param cert_path   Optional certificate path (defaults to /opt/loxilb/cert/{hostname})
- * @return 0 on success, negative error code on failure
+ * @return 0 on success, -EEXIST when the name is in the store already (whoever
+ *         holds it), another negative error code on failure
  */
 int
 proxy_add_sni_certificate(const char *hostname, const char *cert_path)
 {
   ssl_cert_entry_t *cert_entry = NULL;
+  ssl_cert_entry_t *held = NULL;
   char key[sizeof(cert_entry->hostname)];
 
   if (!hostname || hostname[0] == '\0' ||
@@ -808,11 +890,20 @@ proxy_add_sni_certificate(const char *hostname, const char *cert_path)
     return -ENOENT;  // Certificate files not found
   }
 
-  // Add to GLOBAL certificate map (thread-safe)
+  // Add to GLOBAL certificate map. The name may have been taken while the
+  // certificate loaded, so it is looked up again under the write lock: the
+  // entry that is there stays, whoever holds it.
   pthread_rwlock_wrlock(&proxy_struct->global_cert_lock);
-  HASH_ADD_STR(proxy_struct->global_cert_map, hostname, cert_entry);
+  HASH_FIND_STR(proxy_struct->global_cert_map, key, held);
+  if (!held)
+    HASH_ADD_STR(proxy_struct->global_cert_map, hostname, cert_entry);
   pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
 
+  if (held) {
+    SSL_CTX_free((SSL_CTX *)cert_entry->ssl_ctx);
+    free(cert_entry);
+    return -EEXIST;
+  }
   return 0;
 }
 
@@ -821,7 +912,9 @@ proxy_add_sni_certificate(const char *hostname, const char *cert_path)
  * Called by REST API: DELETE /api/v1/sni/certificates
  *
  * @param hostname    Hostname to remove
- * @return 0 on success, negative error code on failure
+ * @return 0 on success, -ENOENT when the store has no such entry, -EBUSY when
+ *         a certId holds the name (the entry stays: it goes with its certId,
+ *         or when that certId's names are set without it)
  */
 int
 proxy_remove_sni_certificate(const char *hostname)
@@ -848,6 +941,11 @@ proxy_remove_sni_certificate(const char *hostname)
     return -ENOENT;
   }
 
+  if (cert_entry->owner[0] != '\0') {
+    pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
+    return -EBUSY;
+  }
+
   // Remove from hash table
   HASH_DEL(proxy_struct->global_cert_map, cert_entry);
   pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
@@ -859,6 +957,28 @@ proxy_remove_sni_certificate(const char *hostname)
   free(cert_entry);
 
   return 0;
+}
+
+int
+proxy_sni_certificate_owner(const char *hostname, char *owner, size_t owner_sz)
+{
+  ssl_cert_entry_t *cert_entry = NULL;
+  char key[sizeof(cert_entry->hostname)];
+  int rc = -ENOENT;
+
+  if (!hostname || hostname[0] == '\0' || !owner || owner_sz == 0 ||
+      sni_store_key(hostname, key, sizeof(key)) != 0)
+    return -EINVAL;
+
+  owner[0] = '\0';
+  pthread_rwlock_rdlock(&proxy_struct->global_cert_lock);
+  HASH_FIND_STR(proxy_struct->global_cert_map, key, cert_entry);
+  if (cert_entry) {
+    snprintf(owner, owner_sz, "%s", cert_entry->owner);
+    rc = 0;
+  }
+  pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
+  return rc;
 }
 
 /**
@@ -948,17 +1068,25 @@ proxy_get_ssl_ctx_for_hostname(const char *hostname)
 }
 
 // ============================================================================
-// (..16): certId registry LAYERED OVER the SNI store.
+// certId registry LAYERED OVER the SNI store.
 //
 // The certId is the canonical management handle for ALL TLS material (frontend
-// certs, backend CA/client certs), referenced by short id instead of
-// inline path strings (the 768 proxy_arg bytes reclaimed in Task 1). Selection
-// at handshake stays BY HOSTNAME (the SNI callback is byte-for-byte unchanged,
-// ); certId only drives upload/rotate/delete and backend resolution.
+// certs, backend CA/client certs), referenced by short id instead of inline
+// path strings. Selection at handshake stays BY HOSTNAME (the SNI callback);
+// a certId only drives upload, rotation, deletion and backend resolution.
+//
+// What holds, whenever global_cert_lock is not held for writing:
+//   - a store entry whose owner is a certId is one of the names that certId
+//     lists, and every name a certId lists is such an entry. A name another
+//     owner holds is never listed, changed or removed on a certId's behalf;
+//   - the entries of one certId share one SSL_CTX, each with a reference of
+//     its own, so a rotation reads the material once.
 //
 // Concurrency: the certId map shares proxy_struct->global_cert_lock with the SNI
-// store (one lock domain, lock priority 8) so register/rotate/delete mutate both
-// maps atomically with no new lock-ordering edge.
+// store (one lock domain, lock priority 8). Material is read and contexts are
+// built outside the lock; the owners are checked and the maps changed inside
+// ONE write-locked section, so a handshake sees a certId's names either all as
+// they were or all as they are now, and a call that is refused changes nothing.
 // ============================================================================
 
 /**
@@ -970,175 +1098,417 @@ proxy_certid_dir(const char *certId, char *out, size_t out_sz)
   snprintf(out, out_sz, "%s/%s", PROXY_SSL_CERTID_DIR, certId);
 }
 
-/**
- * proxy_certid_derive_hostnames - Read the leaf cert at <dir>/server.crt and
- * extract its hostnames: every SAN-DNS entry first, CN as the
- * fallback when no SAN-DNS is present. Modern SAN-only certs (empty CN) are
- * handled via their SAN. We deliberately do NOT use the OpenSSL single-name
- * host-match helper here — it matches one supplied name and would not ENUMERATE
- * the cert's own names, which is exactly what SNI registration needs (the
- * registry needs the LIST of names the cert speaks for). Pattern semantics from
- * the CN-pattern path are preserved by reading SAN-DNS / CN directly.
- *
- * @dir_path: managed dir containing server.crt
- * @out:      caller array of [CERTID_MAX_HOSTNAMES][256]
- * Returns: number of hostnames derived (>=0), negative errno on read failure.
- */
 static int
-proxy_certid_derive_hostnames(const char *dir_path,
-                              char out[CERTID_MAX_HOSTNAMES][256])
+certid_ok(const char *certId)
+{
+  return certId && certId[0] != '\0' && strlen(certId) < CERTID_MAX;
+}
+
+/* Whether a name given with a certId can be a store key: 1 to 255 bytes, no
+ * space or control byte, and a "*" only as the whole left-most label with a
+ * name after it ("*.example.com"). The caller checks the rest of its shape. */
+static int
+certid_given_name_ok(const char *name)
+{
+  size_t i, len = strlen(name);
+
+  if (len == 0 || len > 255)
+    return 0;
+  for (i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)name[i];
+
+    if (c <= 0x20 || c == 0x7f)
+      return 0;
+    if (c == '*' && (i != 0 || name[1] != '.' || name[2] == '\0'))
+      return 0;
+  }
+  return 1;
+}
+
+/* Add key to a list of at most CERTID_MAX_HOSTNAMES keys, each there once.
+ * Returns 0 (added, or there already) or -E2BIG. */
+static int
+certid_names_add(char (*keys)[256], int *n, const char *key)
+{
+  int i;
+
+  for (i = 0; i < *n; i++)
+    if (!strcmp(keys[i], key))
+      return 0;
+  if (*n >= CERTID_MAX_HOSTNAMES)
+    return -E2BIG;
+  snprintf(keys[*n], sizeof(keys[*n]), "%s", key);
+  (*n)++;
+  return 0;
+}
+
+/* The names given with a certId (one a line, empty lines passed over) as
+ * store keys. Returns 0, -EINVAL for a name that cannot be a key, -E2BIG. */
+static int
+certid_names_parse(const char *list, char (*keys)[256], int *n)
+{
+  const char *p = list;
+
+  *n = 0;
+  while (*p != '\0') {
+    const char *eol = strchr(p, '\n');
+    size_t len = eol ? (size_t)(eol - p) : strlen(p);
+    char name[256];
+    char key[256];
+    int rc;
+
+    if (len > 255)
+      return -EINVAL;
+    if (len > 0) {
+      memcpy(name, p, len);
+      name[len] = '\0';
+      if (!certid_given_name_ok(name) ||
+          sni_store_key(name, key, sizeof(key)) != 0)
+        return -EINVAL;
+      rc = certid_names_add(keys, n, key);
+      if (rc != 0)
+        return rc;
+    }
+    if (!eol)
+      break;
+    p = eol + 1;
+  }
+  return 0;
+}
+
+/* The store key of a name a certificate lists. -1 for a name that cannot be
+ * one: empty, 256 bytes or more, or with a NUL or a control byte in it (a NUL
+ * would cut the name short of what the certificate says). */
+static int
+certid_leaf_name_key(const unsigned char *name, int len, char *key, size_t key_sz)
+{
+  char buf[256];
+  int i;
+
+  if (!name || len <= 0 || len > 255)
+    return -1;
+  for (i = 0; i < len; i++)
+    if (name[i] < 0x20 || name[i] == 0x7f)
+      return -1;
+  memcpy(buf, name, (size_t)len);
+  buf[len] = '\0';
+  return sni_store_key(buf, key, key_sz);
+}
+
+/* The names the leaf certificate at <dir>/server.crt lists, as store keys:
+ * every SAN-DNS entry, or the CN when it has none (a certificate with SAN-DNS
+ * entries is not read for its CN: RFC 6125). The names are read off the
+ * certificate here, not matched against it: the registry needs the list of
+ * names the certificate speaks for. A wildcard among them keeps the meaning a
+ * certificate gives it (one label).
+ * Returns 0, -EIO when the file cannot be read as a certificate, -E2BIG when
+ * it lists more than CERTID_MAX_HOSTNAMES names, -EINVAL when it lists none.
+ * With first_only a certificate that lists more keeps the first
+ * CERTID_MAX_HOSTNAMES and is not refused: the way a certificate that was
+ * accepted when fewer names were kept is put back at start-up, so that no
+ * name it served stops being served. */
+static int
+certid_names_from_leaf(const char *dir_path, char (*keys)[256], int *n, int first_only)
 {
   char crt_path[512];
+  char key[256];
   FILE *fp;
-  X509 *cert = NULL;
-  int n = 0;
+  X509 *cert;
+  GENERAL_NAMES *sans;
+  int rc = 0;
 
+  *n = 0;
   snprintf(crt_path, sizeof(crt_path), "%s/%s", dir_path, "server.crt");
   fp = fopen(crt_path, "r");
   if (!fp) {
     log_error("proxy_certid: cannot open leaf cert %s", crt_path);
-    return -ENOENT;
+    return -EIO;
   }
   cert = PEM_read_X509(fp, NULL, NULL, NULL);
   fclose(fp);
   if (!cert) {
     log_error("proxy_certid: cannot parse leaf cert %s", crt_path);
-    return -EINVAL;
+    ERR_clear_error();
+    return -EIO;
   }
 
-  // SAN-DNS first (preferred, RFC 6125;).
-  GENERAL_NAMES *sans =
-    (GENERAL_NAMES *)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+  sans = (GENERAL_NAMES *)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
   if (sans) {
     int san_count = sk_GENERAL_NAME_num(sans);
-    for (int i = 0; i < san_count && n < CERTID_MAX_HOSTNAMES; i++) {
+
+    for (int i = 0; i < san_count && rc == 0; i++) {
       const GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
+
       if (gn->type != GEN_DNS)
         continue;
-      const unsigned char *dns = ASN1_STRING_get0_data(gn->d.dNSName);
-      int dns_len = ASN1_STRING_length(gn->d.dNSName);
-      if (dns && dns_len > 0 && dns_len < 256) {
-        memcpy(out[n], dns, dns_len);
-        out[n][dns_len] = '\0';
-        n++;
+      if (certid_leaf_name_key(ASN1_STRING_get0_data(gn->d.dNSName),
+                               ASN1_STRING_length(gn->d.dNSName),
+                               key, sizeof(key)) != 0) {
+        log_warn("proxy_certid: a SAN-DNS entry of %s cannot be a name and is passed over", crt_path);
+        continue;
+      }
+      rc = certid_names_add(keys, n, key);
+      if (rc == -E2BIG && first_only) {
+        log_warn("proxy_certid: %s lists more than %d names: the first %d are registered",
+                 crt_path, CERTID_MAX_HOSTNAMES, CERTID_MAX_HOSTNAMES);
+        rc = 0;
+        break;
       }
     }
     GENERAL_NAMES_free(sans);
   }
 
-  // CN fallback only when no SAN-DNS was found (legacy CN-only certs;).
-  if (n == 0) {
+  if (rc == 0 && *n == 0) {
     X509_NAME *subj = X509_get_subject_name(cert);
-    if (subj) {
-      char cn[256] = {0};
-      int cn_len = X509_NAME_get_text_by_NID(subj, NID_commonName, cn, sizeof(cn) - 1);
-      if (cn_len > 0) {
-        memcpy(out[0], cn, (size_t)cn_len);
-        out[0][cn_len] = '\0';
-        n = 1;
-      }
-    }
+    char cn[256] = {0};
+    int cn_len = subj ? X509_NAME_get_text_by_NID(subj, NID_commonName, NULL, 0) : -1;
+
+    if (cn_len > 0 && cn_len < (int)sizeof(cn) &&
+        X509_NAME_get_text_by_NID(subj, NID_commonName, cn, sizeof(cn)) == cn_len &&
+        certid_leaf_name_key((const unsigned char *)cn, cn_len, key, sizeof(key)) == 0)
+      rc = certid_names_add(keys, n, key);
   }
 
   X509_free(cert);
-  return n;
+  if (rc == 0 && *n == 0) {
+    log_error("proxy_certid: leaf cert %s has no SAN-DNS or CN name", crt_path);
+    rc = -EINVAL;
+  }
+  return rc;
 }
 
-/**
- * proxy_register_cert - register entry point.
- *
- * Preconditions: the Go REST handler has already persisted the PEM
- * material to PROXY_SSL_CERTID_DIR/<certId>/ (server.crt + server.key). This
- * function derives the hostname(s) from the leaf SAN/CN and registers EACH into
- * the SNI store via the EXISTING proxy_add_sni_certificate (NO new loader), then
- * records the certId → {dir, hostnames} mapping for later rotate/delete.
- */
+/* Append "<name>\t<owner>\n" to a report of names held by others, when the
+ * line fits whole. */
+static void
+certid_report_add(char *out, size_t out_sz, size_t *used,
+                  const char *name, const char *owner)
+{
+  int w;
+
+  if (!out || *used >= out_sz)
+    return;
+  w = snprintf(out + *used, out_sz - *used, "%s\t%s\n", name, owner);
+  if (w < 0 || (size_t)w >= out_sz - *used)
+    out[*used] = '\0';
+  else
+    *used += (size_t)w;
+}
+
+/* The context the names of a certId share, built from the pair in its managed
+ * dir and from nothing else: a certId whose material does not load gets no
+ * context (the loader of the SNI API's entries would turn to the default
+ * certificate). The version range and ciphers are those of every store entry
+ * (proxy_server_ssl_ctx_init without a rule). NULL when the pair does not
+ * load. */
+static SSL_CTX *
+certid_ctx_load(const char *dir_path)
+{
+  SSL_CTX *ctx = proxy_server_ssl_ctx_init(NULL);
+
+  if (!ctx)
+    return NULL;
+  if (ssl_ctx_use_pair(ctx, dir_path) != 0 || proxy_ssl_cfg_modes(ctx) != 0) {
+    SSL_CTX_free(ctx);
+    ERR_clear_error();
+    return NULL;
+  }
+  return ctx;
+}
+
+/* A store entry for one name of a certId, with a reference of its own on the
+ * certId's context. */
+static ssl_cert_entry_t *
+certid_entry_new(const char *key, const char *certId, const char *dir_path,
+                 SSL_CTX *ctx, int given)
+{
+  ssl_cert_entry_t *e = calloc(1, sizeof(*e));
+
+  if (!e)
+    return NULL;
+  if (SSL_CTX_up_ref(ctx) != 1) {
+    free(e);
+    return NULL;
+  }
+  snprintf(e->hostname, sizeof(e->hostname), "%s", key);
+  snprintf(e->cert_path, sizeof(e->cert_path), "%s", dir_path);
+  snprintf(e->owner, sizeof(e->owner), "%s", certId);
+  e->wild_labels = given ? 1 : 0;
+  e->ssl_ctx = ctx;
+  e->loaded_ts = time(NULL);
+  return e;
+}
+
+static void
+certid_entry_free(ssl_cert_entry_t *e)
+{
+  if (!e)
+    return;
+  if (e->ssl_ctx)
+    SSL_CTX_free((SSL_CTX *)e->ssl_ctx);
+  free(e);
+}
+
 int
-proxy_register_cert(const char *certId)
+proxy_register_cert_names(const char *certId, const char *names, int skip_taken,
+                          char *conflicts, size_t conflicts_sz)
 {
   cert_id_entry_t *cid = NULL;
+  cert_id_entry_t *held = NULL;
+  ssl_cert_entry_t **ents = NULL;
+  ssl_cert_entry_t *e;
+  char (*keys)[256] = NULL;
+  unsigned char *taken = NULL;
+  SSL_CTX *ctx = NULL;
   char dir_path[256];
-  char hostnames[CERTID_MAX_HOSTNAMES][256];
-  int n, i, registered = 0;
+  size_t used = 0;
+  int given = 0, n = 0, n_taken = 0, i, rc = 0;
 
-  if (!certId || certId[0] == '\0' || strlen(certId) >= CERTID_MAX) {
+  if (conflicts && conflicts_sz > 0)
+    conflicts[0] = '\0';
+  else
+    conflicts = NULL;
+
+  if (!certid_ok(certId)) {
     log_error("proxy_register_cert: invalid certId");
     return -EINVAL;
   }
 
-  // Reject duplicate registration (use rotate to refresh material).
+  // Reject duplicate registration (use rotate to refresh material). Looked up
+  // again under the write lock below; this one spares the load.
   pthread_rwlock_rdlock(&proxy_struct->global_cert_lock);
-  HASH_FIND_STR(proxy_struct->global_certid_map, certId, cid);
+  HASH_FIND_STR(proxy_struct->global_certid_map, certId, held);
   pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
-  if (cid) {
+  if (held) {
     log_warn("proxy_register_cert: certId '%s' already registered (use rotate)", certId);
     return -EEXIST;
   }
 
   proxy_certid_dir(certId, dir_path, sizeof(dir_path));
 
-  n = proxy_certid_derive_hostnames(dir_path, hostnames);
-  if (n < 0)
-    return n;
-  if (n == 0) {
-    log_error("proxy_register_cert: certId '%s' leaf cert has no SAN/CN hostname", certId);
-    return -EINVAL;
+  keys = calloc(CERTID_MAX_HOSTNAMES, sizeof(*keys));
+  taken = calloc(CERTID_MAX_HOSTNAMES, sizeof(*taken));
+  if (!keys || !taken) {
+    rc = -ENOMEM;
+    goto out;
+  }
+  if (names && names[0] != '\0')
+    rc = certid_names_parse(names, keys, &n);
+  if (rc == 0 && n > 0)
+    given = 1;
+  else if (rc == 0)
+    rc = certid_names_from_leaf(dir_path, keys, &n, skip_taken);
+  if (rc != 0)
+    goto out;
+
+  ctx = certid_ctx_load(dir_path);
+  if (!ctx) {
+    rc = -EIO;
+    goto out;
   }
 
-  // Register every derived hostname into the SNI store (reuse the proven loader).
-  // The managed dir is an absolute path → proxy_ssl_cfg_opts loads
-  // <dir>/server.crt + <dir>/server.key for each hostname entry.
-  for (i = 0; i < n; i++) {
-    int rc = proxy_add_sni_certificate(hostnames[i], dir_path);
-    if (rc == 0 || rc == -EEXIST)
-      registered++;
-    else
-      log_warn("proxy_register_cert: SNI add for host '%s' (certId '%s') rc=%d",
-               hostnames[i], certId, rc);
-  }
-  if (registered == 0) {
-    log_error("proxy_register_cert: no hostnames registered for certId '%s'", certId);
-    return -ENOENT;
-  }
-
-  // Record the certId → {dir, hostnames} mapping under the shared lock.
+  // Everything the write-locked section puts in place is made before it.
   cid = calloc(1, sizeof(*cid));
-  if (!cid)
-    return -ENOMEM;
-  strncpy(cid->certId, certId, sizeof(cid->certId) - 1);
-  strncpy(cid->dir_path, dir_path, sizeof(cid->dir_path) - 1);
-  cid->n_hostnames = n;
-  for (i = 0; i < n; i++) {
-    strncpy(cid->hostnames[i], hostnames[i], sizeof(cid->hostnames[i]) - 1);
+  ents = calloc((size_t)n, sizeof(*ents));
+  if (cid)
+    cid->hostnames = calloc((size_t)n, sizeof(*cid->hostnames));
+  if (!cid || !ents || !cid->hostnames) {
+    rc = -ENOMEM;
+    goto out;
   }
+  for (i = 0; i < n; i++) {
+    ents[i] = certid_entry_new(keys[i], certId, dir_path, ctx, given);
+    if (!ents[i]) {
+      rc = -ENOMEM;
+      goto out;
+    }
+  }
+  snprintf(cid->certId, sizeof(cid->certId), "%s", certId);
+  snprintf(cid->dir_path, sizeof(cid->dir_path), "%s", dir_path);
+  cid->names_given = given;
   cid->loaded_ts = time(NULL);
 
   pthread_rwlock_wrlock(&proxy_struct->global_cert_lock);
-  HASH_ADD_STR(proxy_struct->global_certid_map, certId, cid);
+  HASH_FIND_STR(proxy_struct->global_certid_map, certId, held);
+  if (held) {
+    rc = -EEXIST;
+  } else {
+    for (i = 0; i < n; i++) {
+      HASH_FIND_STR(proxy_struct->global_cert_map, keys[i], e);
+      if (e) {
+        certid_report_add(conflicts, conflicts_sz, &used, keys[i], e->owner);
+        taken[i] = 1;
+        n_taken++;
+      }
+    }
+    if (n_taken > 0 && !skip_taken) {
+      rc = -EBUSY;
+    } else {
+      for (i = 0; i < n; i++) {
+        if (taken[i])
+          continue;
+        e = ents[i];
+        ents[i] = NULL;
+        HASH_ADD_STR(proxy_struct->global_cert_map, hostname, e);
+        memcpy(cid->hostnames[cid->n_hostnames++], keys[i], sizeof(keys[i]));
+      }
+      rc = cid->n_hostnames;
+      HASH_ADD_STR(proxy_struct->global_certid_map, certId, cid);
+      cid = NULL;
+    }
+  }
   pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
 
-  log_info("proxy_register_cert: certId '%s' registered (%d hostname(s))", certId, n);
-  return n;
+  if (rc >= 0)
+    log_info("proxy_register_cert: certId '%s' registered (%d of %d name(s), %s)",
+             certId, rc, n, given ? "given" : "from the leaf");
+  else if (rc == -EBUSY)
+    log_warn("proxy_register_cert: certId '%s' not registered: %d of its %d name(s) held by another owner",
+             certId, n_taken, n);
+  else
+    log_warn("proxy_register_cert: certId '%s' not registered (%d)", certId, rc);
+
+out:
+  if (ents) {
+    for (i = 0; i < n; i++)
+      certid_entry_free(ents[i]);
+    free(ents);
+  }
+  if (cid) {
+    free(cid->hostnames);
+    free(cid);
+  }
+  if (ctx)
+    SSL_CTX_free(ctx);   /* each entry holds a reference of its own */
+  free(taken);
+  free(keys);
+  return rc;
 }
 
-/**
- * proxy_rotate_cert - atomic rotation.
- *
- * The Go handler has already swapped fresh PEM into the managed dir. For each
- * hostname this certId owns, load a NEW SSL_CTX and swap it into the SNI store
- * entry under the global_cert_lock WRITE-lock. The OLD ctx is freed only AFTER
- * it is unlinked — in-flight connections already hold their own reference via
- * SSL_set_SSL_CTX-derived SSL objects, so a torn read of a half-swapped cert is
- * impossible ( mitigated). Zero-downtime: the swap is a pointer
- * assignment under the lock.
- */
 int
-proxy_rotate_cert(const char *certId)
+proxy_rotate_cert_names(const char *certId, const char *names,
+                        char *conflicts, size_t conflicts_sz)
 {
   cert_id_entry_t *cid = NULL;
-  int i, swapped = 0;
+  ssl_cert_entry_t **ents = NULL;                 /* an entry for each name of the new set */
+  ssl_cert_entry_t *gone[CERTID_MAX_HOSTNAMES];   /* entries taken out of the store */
+  SSL_CTX *old_ctx[CERTID_MAX_HOSTNAMES];         /* contexts that were swapped out */
+  ssl_cert_entry_t *e;
+  char (*keys)[256] = NULL;
+  char (*list)[256] = NULL;                       /* the certId's list of names to be */
+  char (*old_list)[256] = NULL;
+  SSL_CTX *ctx = NULL;
+  char dir_path[256];
+  size_t used = 0;
+  int given = 0, n = 0, n_gone = 0, n_old = 0, n_busy = 0;
+  int i, j, rc = 0, leaf_rc = 0;
+  time_t now;
 
-  if (!certId || certId[0] == '\0') {
+  if (conflicts && conflicts_sz > 0)
+    conflicts[0] = '\0';
+  else
+    conflicts = NULL;
+
+  if (!certid_ok(certId)) {
     log_error("proxy_rotate_cert: invalid certId");
     return -EINVAL;
   }
@@ -1150,58 +1520,259 @@ proxy_rotate_cert(const char *certId)
     log_error("proxy_rotate_cert: certId '%s' not found", certId);
     return -ENOENT;
   }
+  cid = NULL;   /* looked up again under the write lock */
 
-  for (i = 0; i < cid->n_hostnames; i++) {
-    // Build the fresh ctx OUTSIDE the lock (load is the slow part).
-    SSL_CTX *new_ctx = proxy_load_ssl_ctx_for_host(cid->dir_path, 0);
-    if (!new_ctx) {
-      log_error("proxy_rotate_cert: reload failed for host '%s' (certId '%s')",
-                cid->hostnames[i], certId);
-      continue;
-    }
+  proxy_certid_dir(certId, dir_path, sizeof(dir_path));
 
-    // Swap into the SNI store entry under the write-lock; free the old ctx after
-    // it is unlinked from the map (in-flight SSL objects keep their own ref).
-    SSL_CTX *old_ctx = NULL;
-    ssl_cert_entry_t *sni = NULL;
-    char key[sizeof(sni->hostname)];
-    pthread_rwlock_wrlock(&proxy_struct->global_cert_lock);
-    if (sni_store_key(cid->hostnames[i], key, sizeof(key)) == 0)
-      HASH_FIND_STR(proxy_struct->global_cert_map, key, sni);
-    if (sni) {
-      old_ctx = (SSL_CTX *)sni->ssl_ctx;
-      sni->ssl_ctx = new_ctx;
-      sni->loaded_ts = time(NULL);
-      swapped++;
-    }
-    pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
-
-    if (old_ctx)
-      SSL_CTX_free(old_ctx);  // safe: unlinked; live SSLs hold their own ref
-    if (!sni) {
-      // Hostname not in the SNI store (was never registered) — register fresh.
-      SSL_CTX_free(new_ctx);
-      proxy_add_sni_certificate(cid->hostnames[i], cid->dir_path);
-      swapped++;
-    }
+  keys = calloc(CERTID_MAX_HOSTNAMES, sizeof(*keys));
+  if (!keys) {
+    rc = -ENOMEM;
+    goto out;
+  }
+  if (names && names[0] != '\0') {
+    rc = certid_names_parse(names, keys, &n);
+    if (rc != 0)
+      goto out;
+  }
+  if (n > 0) {
+    given = 1;
+  } else {
+    // No names with the call. Whether the new leaf's names are the new set is
+    // the certId's to say (names_given), and that is read under the write
+    // lock; the leaf is read here, where reading may take its time.
+    leaf_rc = certid_names_from_leaf(dir_path, keys, &n, 0);
+    if (leaf_rc != 0)
+      n = 0;
   }
 
-  cid->loaded_ts = time(NULL);
-  log_info("proxy_rotate_cert: certId '%s' rotated (%d hostname(s) swapped)", certId, swapped);
-  return swapped > 0 ? 0 : -ENOENT;
+  // The fresh context is built OUTSIDE the lock (the load is the slow part).
+  ctx = certid_ctx_load(dir_path);
+  if (!ctx) {
+    rc = -EIO;
+    goto out;
+  }
+
+  if (n > 0) {
+    ents = calloc((size_t)n, sizeof(*ents));
+    list = calloc((size_t)n, sizeof(*list));
+    if (!ents || !list) {
+      rc = -ENOMEM;
+      goto out;
+    }
+    for (i = 0; i < n; i++) {
+      ents[i] = certid_entry_new(keys[i], certId, dir_path, ctx, given);
+      if (!ents[i]) {
+        rc = -ENOMEM;
+        goto out;
+      }
+    }
+    memcpy(list, keys, (size_t)n * sizeof(*list));
+  }
+
+  now = time(NULL);
+  pthread_rwlock_wrlock(&proxy_struct->global_cert_lock);
+  HASH_FIND_STR(proxy_struct->global_certid_map, certId, cid);
+  if (!cid) {
+    rc = -ENOENT;
+  } else if (!given && cid->names_given) {
+    // Names that were given stay the set: each takes the new context. The
+    // references are taken first so that the swap itself cannot stop midway.
+    for (i = 0; i < cid->n_hostnames; i++)
+      if (SSL_CTX_up_ref(ctx) != 1)
+        break;
+    if (i < cid->n_hostnames) {
+      while (i-- > 0)
+        SSL_CTX_free(ctx);
+      rc = -ENOMEM;
+    } else {
+      for (i = 0; i < cid->n_hostnames; i++) {
+        HASH_FIND_STR(proxy_struct->global_cert_map, cid->hostnames[i], e);
+        if (e && !strcmp(e->owner, certId)) {
+          old_ctx[n_old++] = (SSL_CTX *)e->ssl_ctx;
+          e->ssl_ctx = ctx;
+          e->loaded_ts = now;
+        } else {
+          old_ctx[n_old++] = ctx;   /* no entry to take it: the reference goes back */
+        }
+      }
+      cid->loaded_ts = now;
+    }
+  } else if (!given && leaf_rc != 0) {
+    rc = leaf_rc;
+  } else {
+    for (i = 0; i < n; i++) {
+      HASH_FIND_STR(proxy_struct->global_cert_map, keys[i], e);
+      if (e && strcmp(e->owner, certId) != 0) {
+        certid_report_add(conflicts, conflicts_sz, &used, keys[i], e->owner);
+        n_busy++;
+      }
+    }
+    if (n_busy > 0) {
+      rc = -EBUSY;
+    } else {
+      // Names left out of the new set leave the store.
+      for (i = 0; i < cid->n_hostnames; i++) {
+        for (j = 0; j < n; j++)
+          if (!strcmp(cid->hostnames[i], keys[j]))
+            break;
+        if (j < n)
+          continue;
+        HASH_FIND_STR(proxy_struct->global_cert_map, cid->hostnames[i], e);
+        if (e && !strcmp(e->owner, certId)) {
+          HASH_DEL(proxy_struct->global_cert_map, e);
+          gone[n_gone++] = e;
+        }
+      }
+      // Names kept take the new context; names added enter the store.
+      for (i = 0; i < n; i++) {
+        HASH_FIND_STR(proxy_struct->global_cert_map, keys[i], e);
+        if (e) {
+          void *was = e->ssl_ctx;
+
+          e->ssl_ctx = ents[i]->ssl_ctx;
+          ents[i]->ssl_ctx = was;   /* freed below with the entry not used */
+          e->wild_labels = given ? 1 : 0;
+          e->loaded_ts = now;
+        } else {
+          e = ents[i];
+          ents[i] = NULL;
+          HASH_ADD_STR(proxy_struct->global_cert_map, hostname, e);
+        }
+      }
+      old_list = cid->hostnames;
+      cid->hostnames = list;
+      list = NULL;
+      cid->n_hostnames = n;
+      cid->names_given = given;
+      cid->loaded_ts = now;
+    }
+  }
+  pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
+
+  // What left the store is freed after the lock: a handshake that selected an
+  // old context holds a reference of its own (sni_servername_callback).
+  for (i = 0; i < n_gone; i++)
+    certid_entry_free(gone[i]);
+  for (i = 0; i < n_old; i++)
+    SSL_CTX_free(old_ctx[i]);
+
+  if (rc == 0)
+    log_info("proxy_rotate_cert: certId '%s' rotated (%d name(s) removed)", certId, n_gone);
+  else if (rc == -EBUSY)
+    log_warn("proxy_rotate_cert: certId '%s' not rotated: %d name(s) of the new set held by another owner",
+             certId, n_busy);
+  else
+    log_warn("proxy_rotate_cert: certId '%s' not rotated (%d)", certId, rc);
+
+out:
+  if (ents) {
+    for (i = 0; i < n; i++)
+      certid_entry_free(ents[i]);
+    free(ents);
+  }
+  if (ctx)
+    SSL_CTX_free(ctx);
+  free(list);
+  free(old_list);
+  free(keys);
+  return rc;
+}
+
+int
+proxy_cert_names(const char *certId, char *out, size_t out_sz, int *given)
+{
+  cert_id_entry_t *cid = NULL;
+  ssl_cert_entry_t *e;
+  size_t used = 0;
+  int i, n = 0, rc = 0;
+
+  if (!certid_ok(certId) || !out || out_sz == 0)
+    return -EINVAL;
+  out[0] = '\0';
+
+  pthread_rwlock_rdlock(&proxy_struct->global_cert_lock);
+  HASH_FIND_STR(proxy_struct->global_certid_map, certId, cid);
+  if (!cid) {
+    rc = -ENOENT;
+  } else {
+    if (given)
+      *given = cid->names_given;
+    for (i = 0; i < cid->n_hostnames; i++) {
+      int w;
+
+      // Read off the store: a name counts when its entry is this certId's.
+      HASH_FIND_STR(proxy_struct->global_cert_map, cid->hostnames[i], e);
+      if (!e || strcmp(e->owner, certId) != 0)
+        continue;
+      w = snprintf(out + used, out_sz - used, "%s\n", cid->hostnames[i]);
+      if (w < 0 || (size_t)w >= out_sz - used) {
+        rc = -ENOSPC;
+        break;
+      }
+      used += (size_t)w;
+      n++;
+    }
+  }
+  pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
+
+  if (rc != 0) {
+    out[0] = '\0';
+    return rc;
+  }
+  return n;
+}
+
+/* The calls as they were before names could be given: the names are the
+ * leaf's. Registration here keeps what it did for a certificate that lists a
+ * name already in the store: the certId is registered, and the earlier owner
+ * keeps that name. (It no longer counts the name as the certId's own, so the
+ * name does not go when this certId is deleted.) */
+int
+proxy_register_cert(const char *certId)
+{
+  size_t sz = (size_t)CERTID_MAX_HOSTNAMES * (256 + CERTID_MAX + 2);
+  char *skipped = malloc(sz);
+  int rc = proxy_register_cert_names(certId, NULL, 1, skipped, skipped ? sz : 0);
+
+  if (rc >= 0 && skipped) {
+    char *line = skipped;
+    char *eol;
+
+    while ((eol = strchr(line, '\n')) != NULL) {
+      char *tab = memchr(line, '\t', (size_t)(eol - line));
+
+      *eol = '\0';
+      if (tab) {
+        *tab = '\0';
+        log_warn("proxy_register_cert: certId '%s' does not get '%s': %s%s holds it",
+                 certId, line, tab[1] ? "certId " : "the SNI API", tab + 1);
+      }
+      line = eol + 1;
+    }
+  }
+  free(skipped);
+  return rc;
+}
+
+int
+proxy_rotate_cert(const char *certId)
+{
+  return proxy_rotate_cert_names(certId, NULL, NULL, 0);
 }
 
 /**
- * proxy_delete_cert - delete entry point. Scoped: removes ONLY this
- * certId's derived hostnames from the SNI store and frees the registry entry.
+ * proxy_delete_cert - delete entry point. Removes this certId's own names
+ * from the SNI store and frees the registry entry.
  */
 int
 proxy_delete_cert(const char *certId)
 {
   cert_id_entry_t *cid = NULL;
-  int i;
+  ssl_cert_entry_t *gone[CERTID_MAX_HOSTNAMES];
+  ssl_cert_entry_t *e;
+  int i, n_gone = 0;
 
-  if (!certId || certId[0] == '\0') {
+  if (!certid_ok(certId)) {
     log_error("proxy_delete_cert: invalid certId");
     return -EINVAL;
   }
@@ -1210,6 +1781,13 @@ proxy_delete_cert(const char *certId)
   HASH_FIND_STR(proxy_struct->global_certid_map, certId, cid);
   if (cid) {
     HASH_DEL(proxy_struct->global_certid_map, cid);
+    for (i = 0; i < cid->n_hostnames; i++) {
+      HASH_FIND_STR(proxy_struct->global_cert_map, cid->hostnames[i], e);
+      if (e && !strcmp(e->owner, certId)) {
+        HASH_DEL(proxy_struct->global_cert_map, e);
+        gone[n_gone++] = e;
+      }
+    }
   }
   pthread_rwlock_unlock(&proxy_struct->global_cert_lock);
 
@@ -1218,13 +1796,10 @@ proxy_delete_cert(const char *certId)
     return -ENOENT;
   }
 
-  // Unregister each derived hostname (proxy_remove_sni_certificate takes its own
-  // write-lock, so do this after dropping ours to keep the lock domain simple).
-  for (i = 0; i < cid->n_hostnames; i++) {
-    proxy_remove_sni_certificate(cid->hostnames[i]);
-  }
-
-  log_info("proxy_delete_cert: certId '%s' deleted (%d hostname(s))", certId, cid->n_hostnames);
+  for (i = 0; i < n_gone; i++)
+    certid_entry_free(gone[i]);
+  log_info("proxy_delete_cert: certId '%s' deleted (%d name(s))", certId, n_gone);
+  free(cid->hostnames);
   free(cid);
   return 0;
 }
