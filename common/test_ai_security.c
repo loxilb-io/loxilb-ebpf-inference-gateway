@@ -142,6 +142,15 @@ test_upstream_hygiene(void)
   assert(has_header(output, n, "authorization", "Bearer tok"));
   assert(has_header(output, n, "x-auth-tenant", "spoofed-t"));
 
+  /* The same service, a request whose key was the Bearer value: the gate
+   * marked it consumed, so it goes no further. Nothing else changes. */
+  n = ai_security_h2_upstream_hygiene(input, 5, output, 7,
+                                      1, 0, 0, 1, 0, NULL, NULL);
+  assert(n == 4);
+  assert(!has_header(output, n, "authorization", NULL));
+  assert(has_header(output, n, "x-auth-tenant", "spoofed-t"));
+  assert(has_header(output, n, "x-auth-user", "spoofed-u"));
+
   /* forward_identity with no user: only the tenant is injected. */
   n = ai_security_h2_upstream_hygiene(input, 5, output, 7,
                                       3, 1, 0, 1, 1, "tenant-1", "");

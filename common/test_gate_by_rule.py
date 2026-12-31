@@ -26,9 +26,22 @@ request is routed to its own rule; these rows hold that the rest follows it:
            also behind one that was served for a tenant; not cleared while
            that one's answer is owed. A request to a plain rule has none,
            also once the listener's last AI-gateway rule is gone.
+  size     a body with no JSON type is held whole or streamed by one length:
+           the gate and dispatch read a model from it on the same side.
+  owed     a request that names another model, or that goes to another rule,
+           does not release the backend connection an earlier answer is
+           still owed on: it is not relayed and the connection ends after
+           that answer. The keep-alive decision's own lines.
   llmd     the class and the tenant are forwarded (fc_llmd_headers) for a
            request whose own rule has the option on, not for one that follows
            such a request on the connection to another rule.
+  multi    a read carrying more than one request is not refused for its rule's
+           api_key_auth: each request is checked on its own. It is where a
+           rule that declares it takes one request a read (prefill/decode,
+           jwt, apikey-or-jwt, network identity forwarded, fc_llmd_headers,
+           the class stage), and on a listener that routes by request. The
+           bundled llhttp frames the reads.
+  capture  which X-Api-Key values are kept: non-empty, under 256 bytes.
   static   what the guard rests on, read from the source: a request is
            complete at one place, every gate site resolves the request's
            rule before it reads the rule's kind, and that one pool is
@@ -98,7 +111,8 @@ typedef struct {
 static proxy_epval_t first_pool, rule_pool;
 static proxy_map_ent_t listener = { .first = &first_pool };
 static proxy_epval_t *sp_pool_first(const proxy_map_ent_t *n) { return n ? n->first : NULL; }
-static int proxy_svc_forwards_netid(proxy_map_ent_t *node) { (void)node; return 0; }
+static int svc_fwd;
+static int proxy_svc_forwards_netid(proxy_map_ent_t *node) { (void)node; return svc_fwd; }
 int ai_security_should_strip_api_key(uint8_t policy);
 static int rows, bad;
 static void row(int ok, const char *what)
@@ -189,6 +203,135 @@ int main(void)
 }
 '''
 
+multi_rows = r'''
+#include "sockproxy_creq_block.h"
+#include "sockproxy_ka_leg.h"
+static int l7_on, routes, pd, llmd, class_on, ai = 1;
+int ai_gw_class_on(void) { return class_on; }
+static int l7_policy_on(const proxy_map_ent_t *n) { (void)n; return l7_on; }
+static int sp_listener_routes_by_request(const proxy_map_ent_t *n) { (void)n; return routes; }
+/* MULTI */
+#define R1 "POST /a HTTP/1.1\r\nHost: a\r\nX-Api-Key: k\r\nContent-Length: 4\r\n\r\nbody"
+#define R2 "GET /b HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer k\r\n\r\n"
+static int f_begin(llhttp_t *p) { creq_block_msg_begin(p->data); return 0; }
+static int f_hdrs(llhttp_t *p) { creq_block_hdrs_done(p->data); return 0; }
+static int f_done(llhttp_t *p) { creq_block_msg_done(p->data); return 0; }
+/* The request framer over the reads, as creq_feed runs it; 1 when the last
+ * read is refused, -1 when an earlier one is. */
+static int refused(int policy, int switched, const char *const *reads, int n)
+{
+  llhttp_settings_t s;
+  llhttp_t p;
+  creq_block_t b;
+  int r = 0;
+
+  llhttp_settings_init(&s);
+  s.on_message_begin = f_begin; s.on_headers_complete = f_hdrs; s.on_message_complete = f_done;
+  llhttp_init(&p, HTTP_REQUEST, &s); p.data = &b;
+  creq_block_reset(&b);
+  memset(&first_pool, 0, sizeof(first_pool)); first_pool.apikey_auth = (uint8_t)policy;
+  first_pool.pd_disagg_enabled = (uint8_t)pd;
+  first_pool.fc.cfg.llmd_headers = (uint8_t)llmd; first_pool.ai_gw_mode = (uint8_t)ai;
+  for (int i = 0; i < n; i++) {
+    if (r) return -1;
+    creq_block_read_begin(&b);
+    if (llhttp_execute(&p, reads[i], strlen(reads[i])) != HPE_OK) return -2;
+    creq_block_read_end(&b, 1);
+    r = ka_read_multi(b.rd_msgs, b.at_start) && sp_multi_read_refused(&listener, switched);
+  }
+  return r;
+}
+#define READS(...) (const char *const[]){ __VA_ARGS__ }, (int)(sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *))
+int main(void)
+{
+  row(refused(1, 0, READS(R1 R2)) == 0, "multi: required, one rule that takes every request: two requests in one read: not refused");
+  row(refused(2, 0, READS(R1 R2)) == 0, "multi: disabled: not refused");
+  for (int policy = 3; policy <= 4; policy++) {
+    static const char *const names[] = { "jwt", "apikey-or-jwt" };
+    char what[120];
+#define JROW(want, reads, text) do { \
+    snprintf(what, sizeof(what), "multi: %s, %s", names[policy - 3], text); \
+    row(refused(policy, 0, reads) == (want), what); } while (0)
+    JROW(1, READS(R1 R2), "two requests in one read: refused");
+    JROW(1, READS(R1, R2 R1), "two requests in a later read: refused");
+    JROW(1, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy" R2),
+         "the end of a body and the next request in one read: refused");
+    JROW(1, READS(R1 "GET /b HT"), "a request and the start of the next in one read: refused");
+    JROW(0, READS(R1, R2, R1), "keep-alive requests, each in its own read: not refused");
+    JROW(0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy", R2),
+         "a body cut over two reads: not refused");
+    JROW(0, READS(R2 "\r\n", R2), "an empty line behind a request: not refused");
+  }
+  row(refused(1, 0, READS(R1, R2 R1)) == 0, "multi: required, two requests in a later read: not refused");
+  row(refused(1, 0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy" R2)) == 0,
+      "multi: required, the end of a body and the next request in one read: not refused");
+  row(refused(1, 0, READS(R1 "GET /b HT")) == 0, "multi: required, a request and the start of the next in one read: not refused");
+  row(refused(0, 0, READS(R1 R2)) == 0, "multi: api_key_auth not declared: not refused, as before");
+  row(refused(1, 0, READS(R1)) == 0, "multi: required, one request in one read: not refused");
+  row(refused(1, 0, READS(R1, R2, R1)) == 0, "multi: required, keep-alive requests, each in its own read: not refused");
+  row(refused(1, 0, READS("GET /b HTTP/1.1\r\nHo", "st: a\r\n\r\n", R2)) == 0, "multi: required, a head cut over two reads: not refused");
+  row(refused(1, 0, READS("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbo", "dy", R2)) == 0,
+      "multi: required, a body cut over two reads: not refused");
+  row(refused(1, 0, READS(R2 "\r\n", R2)) == 0, "multi: required, an empty line behind a request: not refused");
+  row(refused(1, 1, READS(R1 R2)) == 0, "multi: required, after a protocol switch: not refused");
+  pd = 1;
+  row(refused(1, 0, READS(R1 R2)) == 1, "multi: a prefill/decode rule, required: refused, as before");
+  row(refused(2, 0, READS(R1, R2 R1)) == 1, "multi: a prefill/decode rule, disabled, two requests in a later read: refused, as before");
+  row(refused(1, 0, READS(R1)) == 0, "multi: a prefill/decode rule, required, one request in one read: not refused");
+  row(refused(0, 0, READS(R1 R2)) == 0, "multi: a prefill/decode rule, api_key_auth not declared: not refused, as before");
+  pd = 0;
+  /* The other terms, each alone: a rule that declares api_key_auth, one that
+   * does not, and one request in the read. */
+  for (int k = 0; k < 3; k++) {
+    static const char *const terms[] = { "network identity forwarded", "fc_llmd_headers on", "the class stage on" };
+    char what[120];
+    svc_fwd = k == 0; llmd = k == 1; class_on = k == 2;
+#define TROW(want, policy, reads, text) do { \
+    snprintf(what, sizeof(what), "multi: %s, %s", terms[k], text); \
+    row(refused(policy, 0, reads) == (want), what); } while (0)
+    TROW(1, 1, READS(R1 R2), "required: refused");
+    TROW(1, 2, READS(R1 R2), "disabled: refused");
+    TROW(0, 0, READS(R1 R2), "api_key_auth not declared: not refused, as before");
+    TROW(0, 1, READS(R1), "required, one request in one read: not refused");
+  }
+  ai = 0;
+  row(refused(2, 0, READS(R1 R2)) == 0, "multi: the class stage on, disabled, not an AI-gateway rule: not refused");
+  ai = 1; svc_fwd = llmd = class_on = 0;
+  routes = 1;
+  row(refused(0, 0, READS(R1 R2)) == 1, "multi: a listener that routes by request: refused, as before");
+  row(refused(0, 1, READS(R1 R2)) == 0, "multi: the same after a protocol switch: not refused, as before");
+  printf("group multi: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+capture_rows = r'''
+#include <strings.h>
+typedef struct { char last_header_name[256]; char x_api_key_raw[256]; } cap_t;
+static const char *h1_kept(size_t length)
+{
+  static cap_t c;
+  cap_t *pfe = &c;
+  static char at[400];
+
+  memset(at, 'k', sizeof(at)); memset(&c, 0, sizeof(c));
+  strcpy(c.last_header_name, "x-api-key");
+/* CAPTURE */
+  return c.x_api_key_raw;
+}
+int main(void)
+{
+  /* What is kept is what the admission gate calls a present X-Api-Key, on
+   * every mode; what is not kept is absent to it (test_ai_admit_identity). */
+  row(strlen(h1_kept(1)) == 1, "capture: an X-Api-Key of 1 byte is kept");
+  row(strlen(h1_kept(255)) == 255, "capture: an X-Api-Key of 255 bytes is kept whole");
+  row(strlen(h1_kept(256)) == 0, "capture: an X-Api-Key of 256 bytes is not kept, nor a part of it");
+  row(strlen(h1_kept(0)) == 0, "capture: an empty X-Api-Key is not kept");
+  printf("group capture: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
 follow_rows = r'''
 /* FOLLOW */
 static int guard(int routed, int copy)
@@ -220,6 +363,8 @@ int main(void)
   /* api_key_auth: 0 and 2 do not enforce; every other value does */
   row(guard(1, 0) == 1, "guard: routed to a rule that requires a key, gated for a plain rule: refused");
   row(guard(3, 2) == 1, "guard: routed to a rule that enforces (3), gated for one declared disabled: refused");
+  row(guard(3, 1) == 1, "guard: routed to a rule that asks for a token, gated by a key: refused");
+  row(guard(1, 3) == 1, "guard: routed to a rule that asks for a key, gated by a token: refused");
   row(guard(1, 1) == 0, "guard: routed to the rule it was gated for: served");
   row(guard(0, 1) == 0, "guard: routed to a plain rule, gated for an enforcing one: served (the stricter gate ran)");
   row(guard(2, 0) == 0, "guard: routed to a rule that does not enforce: served");
@@ -227,7 +372,7 @@ int main(void)
   return bad != 0;
 }
 '''
-FOLLOW_ROWS = 10
+FOLLOW_ROWS = 12
 
 host_rows = r'''
 static char got_host[256];
@@ -588,6 +733,121 @@ int main(void)
 }
 '''
 
+# The gate's block at message-complete and the read path's two conditions, cut
+# from the source: the model each of them takes from a body with no JSON type.
+size_rows = r'''
+#define SP_H1_MEDIA_JSON 1
+#define sp_mcp_enabled(p) 0
+#define sp_listener_gates_by_request(h) 1
+#define extract_model_field(b, n, out, cap) \
+  ((b) && memmem((b), (n), "\"model\":\"m1\"", 12) ? snprintf((out), (cap), "m1") : 0)
+struct req { int json_guard_active, body_pass, http_body_media, http_hdrs_done, json_guard_chunked, is_streamable;
+  size_t http_content_length, rcv_off; uint8_t *rcvbuf; struct { char model[64]; } prefix_key; };
+/* STREAMS */
+#define proxy_fd_ent_t struct req
+/* BODY */
+static void gate(struct req *pfe)
+{
+  const char *gate_body = NULL; size_t gate_body_len = 0;
+/* GATE */
+}
+static int read_for_dispatch(struct req *pfe)
+{
+  int is_streamable = 1, chunked_stream = 0;        /* neither JSON nor a form */
+  if (/* STREAM */) pfe->is_streamable = 1;
+  return /* READ */;
+}
+static void sized(size_t len, int want)
+{
+  static uint8_t buf[70000];
+  struct req r;
+  int n = snprintf((char *)buf, sizeof(buf), "POST / HTTP/1.1\r\nContent-Length: %zu\r\n\r\n", len), d;
+  memset(&r, 0, sizeof(r));
+  memset(buf + n, ' ', len);
+  memcpy(buf + n, "{\"model\":\"m1\"}", 14); buf[n + 13] = ' '; buf[n + len - 1] = '}';
+  r.rcvbuf = buf; r.rcv_off = (size_t)n + len; r.http_content_length = len; r.http_hdrs_done = 1;
+  gate(&r);
+  d = read_for_dispatch(&r);
+  row((r.prefix_key.model[0] != 0) == want && d == want, want ?
+      "size: a body of 65536 bytes with no JSON type is held whole: the gate and dispatch both read its model" :
+      "size: one of 65537 is streamed: neither does");
+}
+int main(void)
+{
+  sized(65536, 1);
+  sized(65537, 0);
+  printf("group size: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
+owed_rows = r'''
+#include <sys/socket.h>
+#include "sockproxy_ka_leg.h"
+#define PROXY_ENT_LOCK(e) ((void)0)
+#define PROXY_ENT_UNLOCK(e) ((void)0)
+#define proxy_fd_ent_t struct owed_conn
+#define shutdown(fd, how) ((void)(shut = 1))
+struct owed_conn { int fd, l7_hdr; size_t rcv_off; void *head; _Atomic uint32_t cresp_forwarded;
+  uint32_t held_end_upto; _Atomic uint8_t held_end; uint32_t buf_reqs_done; struct { uint8_t open; } creq_blk; };
+static int moves, owed, out_already, l7, mcp, shut;
+static int sp_route_keepalive_moves(proxy_fd_ent_t *c, proxy_map_ent_t *n) { (void)c; (void)n; return moves; }
+static int sp_answer_owed_unsent(proxy_fd_ent_t *c, uint32_t held, uint32_t *before) { *before = c->cresp_forwarded - held; return owed; }
+static int sp_pool_held_end_due(proxy_fd_ent_t *c) { (void)c; return out_already; }
+static int l7_policy_on(proxy_map_ent_t *n) { (void)n; return l7; }
+static int sp_mcp_enabled(proxy_fd_ent_t *c) { (void)c; return mcp; }
+static void sp_hdr_disarm(int *h) { *h = 0; }
+enum { KEPT, RELEASED, RELEASED_RULE, HELD, CLOSED };
+static int lines(proxy_fd_ent_t *pfe, int ka_keep, int ka_reason)
+{
+  int ka_l7 = KA_L7_AS_TODAY;
+/* DECIDE */
+  return ka_keep ? KEPT : ka_route ? RELEASED_RULE : RELEASED;
+burst_break:
+  return HELD;
+}
+/* A request behind another on a live backend connection. */
+static int behind(const char *prev, const char *next, int healthy, int stale)
+{
+  ka_leg_ctx_t c = { .leg_live = 1, .ep_pinned = 1, .ep_healthy = healthy, .prev_model = prev, .next_model = next,
+                     .tls_ctx_stale = stale };
+  struct owed_conn e;
+  int reason, keep, got;
+
+  memset(&e, 0, sizeof(e));
+  e.rcv_off = 10; e.cresp_forwarded = 2; shut = 0;
+  keep = !mcp && ka_leg_reusable(&c, &reason);
+  got = lines(&e, keep, reason);
+  if (got == -1) got = shut ? CLOSED : -1;
+  if ((got == HELD || got == CLOSED) != (e.held_end == 1 && e.held_end_upto == 1 && e.rcv_off == 0 && e.cresp_forwarded == 1))
+    return -2;
+  return got;
+}
+int main(void)
+{
+  owed = 1;
+  row(behind("a", "b", 1, 0) == HELD, "owed: another model while an answer is owed: the backend connection is not released, the request is not relayed");
+  row(behind("", "b", 1, 0) == HELD, "owed: the same behind a request that named no model");
+  moves = 1;
+  row(behind("a", "b", 1, 0) == HELD, "owed: the same, the request also goes to another rule");
+  row(behind("a", "a", 1, 0) == HELD, "owed: one model, another rule: as the same");
+  out_already = 1;
+  row(behind("a", "b", 1, 0) == CLOSED, "owed: another model, the owed answer out by now: the connection ends at once");
+  out_already = moves = 0;
+  row(behind("a", "a", 1, 0) == KEPT, "owed: one model, one rule: relayed on the connection, as before");
+  row(behind("a", "a", 0, 0) == RELEASED && behind("a", "a", 1, 1) == RELEASED,
+      "owed: an unhealthy endpoint or a replaced TLS policy: released, as before");
+  l7 = 1; row(behind("a", "b", 1, 0) == RELEASED, "owed: a listener with an L7 policy: as before");
+  l7 = 0; mcp = 1; row(behind("a", "b", 1, 0) == RELEASED, "owed: an MCP listener: as before");
+  mcp = 0; owed = 0;
+  row(behind("a", "b", 1, 0) == RELEASED, "owed: nothing owed, another model: released and selected afresh, as before");
+  moves = 1;
+  row(behind("a", "a", 1, 0) == RELEASED_RULE, "owed: nothing owed, another rule: released for the rule, as before");
+  printf("group owed: %d rows, %d failed\n", rows, bad);
+  return bad != 0;
+}
+'''
+
 def between(src, start, end):
     """The source from start through the first end after it; start is there once."""
     if src.count(start) != 1:
@@ -622,6 +882,8 @@ def static_rows():
              0 < s.find('sp_h1_gate_pool(pfe)') < s.find('pool0->ai_gw_mode') for s in sites),
          "static: the gate at message-complete, the streamed gate and the refusal of a model out of the prefix "
          "each resolve the request's rule (sp_h1_gate_pool) once, before they read the rule's kind")
+    srow(0 < done.find('extract_model_field(') < done.find('sp_h1_gate_pool(pfe)'),
+         "static: at message-complete the body's model is read, whatever its Content-Type, before the request's rule is resolved")
     view = fn('static void\nsp_h1_admit_req_from_headers(')
     apply_ = fn('static int\nsp_h1_admit_apply(')
     views = re.findall(r'sp_h1_admit_req_from_headers\(pfe, hent, &\w+, &\w+(, pool0)?\);', http)
@@ -710,6 +972,29 @@ with tempfile.TemporaryDirectory() as d:
     llmd = llmd_rows.replace('/* FORWARD */', body(http, 'static size_t\nsp_llmd_forward_headers('))
     failed += build_and_run('llmd', prefix + llmd, d) != 0
     sys.stdout.flush()
+    one = 'static int\nsp_rule_one_request_a_read('
+    multi = (body(http, one) if one in http else '') + body(http, 'static int\nsp_multi_read_refused(')
+    failed += build_and_run('multi', prefix + pred + multi_rows.replace('/* MULTI */', multi), d, ('llhttp.c', 'httpapi.c', 'http.c')) != 0
+    sys.stdout.flush()
+    capture = between(http, '  // AI Gateway: Extract X-Api-Key header for data-plane enforcement\n', '\n  }\n')
+    failed += build_and_run('capture', prefix + capture_rows.replace('/* CAPTURE */', capture), d) != 0
+    sys.stdout.flush()
+    try:
+        stream = between(http, '          if (pfe->http_hdrs_done && is_streamable &&\n', 'chunked_stream)')
+        size = (size_rows.replace('/* STREAMS */', between(http, '#define SP_H1_BODY_STREAMS(pfe)', '\n'))
+                .replace('/* BODY */', body(http, 'static const char *\nsp_h1_buffered_body('))
+                .replace('/* GATE */', between(http, '    if (!pfe->json_guard_active && !pfe->body_pass && !sp_mcp_enabled(pfe) &&\n', '\n    }\n'))
+                .replace('/* STREAM */', stream.split('if (', 1)[1])
+                .replace('/* READ */', between(http, '!sp_mcp_enabled(pfe) && !pfe->is_streamable && pfe->http_content_length > 0', 'pfe->rcv_off > 0')))
+    except ValueError as e:
+        print("group size: DOES NOT BUILD: not in sockproxy_http.c: %s" % str(e).strip())
+        failed += 1
+    else:
+        failed += build_and_run('size', prefix + size, d) != 0
+    sys.stdout.flush()
+    decide = between(http, '              int ka_route = ', '              /* Prefix routing:')[:-len('              /* Prefix routing:')]
+    failed += build_and_run('owed', prefix + owed_rows.replace('/* DECIDE */', decide), d) != 0
+    sys.stdout.flush()
     failed += static_rows() != 0
-print("test_gate_by_rule: ok" if not failed else "test_gate_by_rule: FAILED (%d of 9 groups)" % failed)
+print("test_gate_by_rule: ok" if not failed else "test_gate_by_rule: FAILED (%d of 13 groups)" % failed)
 sys.exit(1 if failed else 0)

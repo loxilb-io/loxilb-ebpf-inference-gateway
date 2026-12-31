@@ -29,6 +29,7 @@ proxy_map_ent_t h2fx_ent;
 proxy_fd_ent_t *h2fx_pfe;
 nghttp2_session *h2fx_cl;
 int h2fx_status[H2FX_MAX_STREAMS];
+uint32_t h2fx_reset[H2FX_MAX_STREAMS];
 #define H2FX_MAX_HDRS 16
 /* A value holds a whole request ID (255 bytes). */
 static struct { char name[48]; char value[256]; } h2fx_hdrs[H2FX_MAX_STREAMS][H2FX_MAX_HDRS];
@@ -61,6 +62,9 @@ h2fx_body(int32_t id)
 
 proxy_epval_t *h2fx_lpm;
 int h2fx_lpm_calls;
+proxy_epval_t *h2fx_gate;
+int h2fx_gate_calls;
+char h2fx_gate_host[256], h2fx_gate_path[256], h2fx_gate_body_model[128];
 void (*h2fx_admit)(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res);
 int h2fx_admit_calls;
 int (*h2fx_l7)(proxy_fd_ent_t *pfe, proxy_map_ent_t *ent, proxy_epval_t **tepval_out);
@@ -70,6 +74,8 @@ int (*h2fx_chwbl)(proxy_epval_t *epv, llm_prefix_key_t *key, int *ep);
 h2fx_backend_t h2fx_be[H2FX_MAX_BACKENDS];
 int h2fx_n_be;
 int h2fx_connect_calls;
+int h2fx_connect_refuse;
+int h2fx_legs_given_up;
 int h2fx_be_body_count;
 int32_t h2fx_be_window = 65535;
 
@@ -150,6 +156,15 @@ cl_on_data(nghttp2_session *s, uint8_t flags, int32_t id, const uint8_t *data,
   return 0;
 }
 
+static int
+cl_on_frame_recv(nghttp2_session *s, const nghttp2_frame *f, void *u)
+{
+  (void)s; (void)u;
+  if (f->hd.type == NGHTTP2_RST_STREAM && f->hd.stream_id / 2 < H2FX_MAX_STREAMS)
+    h2fx_reset[f->hd.stream_id / 2] = f->rst_stream.error_code + 1;
+  return 0;
+}
+
 void
 h2fx_deliver(void)
 {
@@ -224,6 +239,8 @@ cl_body_read(nghttp2_session *s, int32_t id, uint8_t *buf, size_t len,
   return (ssize_t)n;
 }
 
+const char *h2fx_api_key;
+
 int32_t
 h2fx_submit_req(const char *path, const char *content_type, const char *conv_id,
                 const char *model, const uint8_t *body, size_t len)
@@ -234,6 +251,7 @@ h2fx_submit_req(const char *path, const char *content_type, const char *conv_id,
     { (uint8_t *)":scheme", (uint8_t *)"http", 7, 4, 0 },
     { (uint8_t *)":authority", (uint8_t *)"all.example", 10, 11, 0 },
     { (uint8_t *)"x-model", (uint8_t *)model, 7, strlen(model), 0 },
+    { NULL, NULL, 0, 0, 0 },
     { NULL, NULL, 0, 0, 0 },
     { NULL, NULL, 0, 0, 0 },
   };
@@ -247,6 +265,9 @@ h2fx_submit_req(const char *path, const char *content_type, const char *conv_id,
   if (conv_id)
     req[nreq++] = (nghttp2_nv){ (uint8_t *)"x-conversation-id", (uint8_t *)conv_id,
                                 17, strlen(conv_id), 0 };
+  if (h2fx_api_key)
+    req[nreq++] = (nghttp2_nv){ (uint8_t *)"x-api-key", (uint8_t *)h2fx_api_key,
+                                9, strlen(h2fx_api_key), 0 };
   if (!len) {
     id = nghttp2_submit_request(h2fx_cl, NULL, req, nreq, NULL, NULL);
   } else {
@@ -275,7 +296,7 @@ h2fx_submit(const char *model, const uint8_t *body, size_t len)
 
 /* ---- pools ---- */
 
-static proxy_epval_t *fx_pools[8];
+static proxy_epval_t *fx_pools[12];
 static int fx_n_pools;
 
 static void
@@ -339,6 +360,16 @@ be_on_begin_headers(nghttp2_session *s, const nghttp2_frame *f, void *u)
 }
 
 static int
+be_on_header(nghttp2_session *s, const nghttp2_frame *f, const uint8_t *name,
+             size_t nlen, const uint8_t *val, size_t vlen, uint8_t flags, void *u)
+{
+  (void)s; (void)f; (void)val; (void)vlen; (void)flags;
+  if (nlen == 9 && !memcmp(name, "x-api-key", 9))
+    be_of(u)->api_keys++;
+  return 0;
+}
+
+static int
 be_on_frame_recv(nghttp2_session *s, const nghttp2_frame *f, void *u)
 {
   h2fx_backend_t *b = be_of(u);
@@ -375,6 +406,8 @@ h2fx_be_pump(int i)
   uint8_t buf[65536];
   ssize_t n;
 
+  if (b->gw_fd < 0)
+    return;   /* the gateway closed its end */
   while ((n = read(b->fd, buf, sizeof(buf))) > 0)
     assert(nghttp2_session_mem_recv(b->srv, buf, (size_t)n) == n);
   assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
@@ -454,6 +487,8 @@ proxy_setup_ep_connect(uint32_t epip, uint16_t epport, uint8_t protocol,
   assert(h2fx_n_be < H2FX_MAX_BACKENDS);
   if (ssl)
     *ssl = NULL;
+  if (h2fx_connect_refuse)
+    return -1;
   b = &h2fx_be[h2fx_n_be++];
   memset(b, 0, sizeof(*b));
   b->pp2len = pp2len;
@@ -463,6 +498,7 @@ proxy_setup_ep_connect(uint32_t epip, uint16_t epport, uint8_t protocol,
   b->fd = p[1];
   nghttp2_session_callbacks_new(&cb);
   nghttp2_session_callbacks_set_on_begin_headers_callback(cb, be_on_begin_headers);
+  nghttp2_session_callbacks_set_on_header_callback(cb, be_on_header);
   nghttp2_session_callbacks_set_on_frame_recv_callback(cb, be_on_frame_recv);
   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, be_on_data);
   assert(nghttp2_session_server_new(&b->srv, cb, b) == 0);
@@ -513,9 +549,33 @@ int proxy_notify_add_fd(int fd, int type, void *priv)
 { (void)fd; (void)type; (void)priv; return 0; }
 int proxy_notify_add_fd_pinned(int fd, int type, void *priv, int pin_fd)
 { (void)fd; (void)type; (void)priv; (void)pin_fd; return 0; }
-int proxy_leg_tls_stale(const proxy_map_ent_t *ent, const proxy_fd_ent_t *bpfe)
+__attribute__((weak)) int proxy_leg_tls_stale(const proxy_map_ent_t *ent, const proxy_fd_ent_t *bpfe)
 { (void)ent; (void)bpfe; return 0; }
-int ai_security_should_strip_api_key(uint8_t policy)
+
+/* The gateway ends a leg itself: the event loop runs the leg's teardown in
+ * the call (notify_delete_ent, proxy_pdestroy). Its part on an HTTP/2 leg:
+ * the leg's streams are answered, the leg leaves its client, the socket is
+ * closed. The shell stays for h2fx_fini. */
+int
+proxy_notify_delete_fd(int fd, int evict)
+{
+  assert(!evict);
+  for (int i = 0; i < h2fx_n_be; i++) {
+    proxy_fd_ent_t *leg = h2fx_be[i].gw_fd == fd ? h2fx_leg(i) : NULL;
+
+    if (!leg)
+      continue;
+    proxy_h2_backend_leg_end(leg);
+    proxy_h2_h1_backend_detach(leg);
+    close(fd);
+    h2fx_be[i].gw_fd = -1;
+    h2fx_legs_given_up++;
+    return 0;
+  }
+  assert(0 && "not the fd of a leg");
+  return -1;
+}
+__attribute__((weak)) int ai_security_should_strip_api_key(uint8_t policy)
 { (void)policy; return 0; }
 
 /* ---- the gateway's decisions: the test's hooks ---- */
@@ -548,6 +608,20 @@ find_endpoint_lpm(proxy_map_ent_t *ent, const char *host, const char *path,
   (void)ent; (void)host; (void)path; (void)model;
   h2fx_lpm_calls++;
   return h2fx_lpm;
+}
+
+proxy_epval_t *sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                                  const char *hdr_model, const char *body_model);
+proxy_epval_t *
+sp_route_gate_pool(proxy_map_ent_t *ent, const char *host, const char *path,
+                   const char *hdr_model, const char *body_model)
+{
+  (void)hdr_model;
+  h2fx_gate_calls++;
+  snprintf(h2fx_gate_host, sizeof(h2fx_gate_host), "%s", host ? host : "(null)");
+  snprintf(h2fx_gate_path, sizeof(h2fx_gate_path), "%s", path ? path : "(null)");
+  snprintf(h2fx_gate_body_model, sizeof(h2fx_gate_body_model), "%s", body_model ? body_model : "");
+  return h2fx_gate ? h2fx_gate : sp_pool_first(ent);
 }
 
 int
@@ -588,6 +662,7 @@ h2fx_init(void)
   nghttp2_session_callbacks_set_send_callback(ccb, cl_send);
   nghttp2_session_callbacks_set_on_header_callback(ccb, cl_on_header);
   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(ccb, cl_on_data);
+  nghttp2_session_callbacks_set_on_frame_recv_callback(ccb, cl_on_frame_recv);
   assert(nghttp2_session_client_new(&h2fx_cl, ccb, NULL) == 0);
   nghttp2_session_callbacks_del(ccb);
   assert(nghttp2_submit_settings(h2fx_cl, NGHTTP2_FLAG_NONE, NULL, 0) == 0);
@@ -608,7 +683,8 @@ h2fx_fini(void)
   sp_pool_hold(&h2fx_pfe->epv, NULL);
   for (int i = 0; i < h2fx_n_be; i++) {
     nghttp2_session_del(h2fx_be[i].srv);
-    close(h2fx_be[i].gw_fd);
+    if (h2fx_be[i].gw_fd >= 0)
+      close(h2fx_be[i].gw_fd);
     close(h2fx_be[i].fd);
   }
   nghttp2_session_del(h2fx_cl);

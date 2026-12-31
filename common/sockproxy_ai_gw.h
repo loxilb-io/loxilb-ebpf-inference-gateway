@@ -49,8 +49,10 @@ typedef struct {
      * the QoS ladder's user dimension reads ONE place regardless of arm. */
     char user_id[128];
     /* Upstream-hygiene switches resolved by the deciding arm (bits from
-     * AI_GW_AUTHF_*). Only the JWT arm sets them; the API-key arm's strip
-     * policy stays keyed on the rule's apikey_auth declaration as before. */
+     * AI_GW_AUTHF_*). Only the JWT validator sets them. On the API-key arm
+     * the admission gate itself adds STRIP_AUTHZ when the key was the Bearer
+     * value; the X-Api-Key strip stays keyed on the rule's apikey_auth
+     * declaration. */
     int  auth_flags;
 } ai_gw_decision_t;
 
@@ -84,10 +86,12 @@ typedef struct {
 #define AI_GW_BEARERF_OVERSIZE   0x1  /* capture exceeded the 4 KB cap; token dropped */
 
 /*
- * llb_ai_validate_key – validate the X-API-Key HTTP header.
+ * llb_ai_validate_key – validate an API key.
  *
  * Parameters:
- *   raw_key    value from the X-API-Key header (NUL-terminated C string)
+ *   raw_key    an X-Api-Key value the gateway keeps, non-empty and under 256
+ *              bytes; otherwise the Bearer value of Authorization, scheme
+ *              tag stripped ("" when neither; NUL-terminated C string)
  *   model_name model name parsed from the request body; pass "" if absent
  *   result     output structure filled on both allow and deny paths
  *
@@ -461,9 +465,11 @@ extern void llb_ai_token_quota_release(char *tenant_id, char *model_name,
  *               prompt_est + max_tokens, plus what was left of
  *               default_tokens. This, not the asked amount, is what the
  *               caller echoes at settlement. Meaningful when *res_epoch != 0
- *   result      output structure; on denial decision=3, retry_after set and
- *               error_code = "token_quota_would_exceed" (distinct from the
- *               post-hoc "token_quota_exceeded" latch denial)
+ *   result      output structure; on denial decision=3 and error_code is
+ *               "token_quota_would_exceed" with retry_after >= 1, or
+ *               "token_reservation_too_large" with retry_after 0 when the
+ *               claim is larger than a bucket can ever hold (both distinct
+ *               from the post-hoc "token_quota_exceeded" latch denial)
  *
  * Returns:
  *    0  admitted (or no quota configured); *res_epoch tags the reservation

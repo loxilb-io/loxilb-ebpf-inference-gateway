@@ -34,8 +34,10 @@ int ai_security_should_strip_api_key(uint8_t policy);
  * twin of the H1 splice block (sockproxy_http.c):
  *   - X-Api-Key stripped when the service claimed the namespace (policy!=0);
  *   - on JWT-capable rules (jwt_capable), CLIENT-sent X-Auth-Tenant/User are
- *     stripped ALWAYS (verified-identity spoof), and Authorization is
- *     stripped when the deciding profile said so (strip_authz);
+ *     stripped ALWAYS (verified-identity spoof);
+ *   - Authorization is stripped when the gate said so (strip_authz): it
+ *     carried the API key that decided, or a JWT whose profile does not pass
+ *     it on;
  *   - on a service with a network-identity binding that forwards identity
  *     (strip_xauth_all), every CLIENT-sent header whose name starts with
  *     X-Auth- is stripped, whatever the rule's auth type;

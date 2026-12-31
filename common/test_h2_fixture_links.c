@@ -113,7 +113,8 @@ NOT_REACHED(ai_security_copy_api_key)
 NOT_REACHED(ai_security_h2_upstream_hygiene)
 NOT_REACHED(chwbl_dec_runtime)
 NOT_REACHED(chwbl_inc_runtime)
-NOT_REACHED(circuit_breaker_candidate)
+/* Every endpoint is one: the selector asks for each. */
+__attribute__((weak)) long circuit_breaker_candidate(void) { return 1; }
 NOT_REACHED(compute_prefix_hash)
 NOT_REACHED(extract_llm_prefix)
 NOT_REACHED(extract_llm_prefix_scanned)

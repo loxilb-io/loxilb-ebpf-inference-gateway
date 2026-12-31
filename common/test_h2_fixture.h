@@ -56,8 +56,11 @@ extern int h2fx_checks, h2fx_failures;
 extern proxy_map_ent_t h2fx_ent;
 extern proxy_fd_ent_t *h2fx_pfe;
 extern nghttp2_session *h2fx_cl;
-#define H2FX_MAX_STREAMS 64
+#define H2FX_MAX_STREAMS 128
 extern int h2fx_status[H2FX_MAX_STREAMS];
+/* h2fx_reset[id / 2] is 1 + the error code of the RST_STREAM the client got
+ * on stream id, 0 when none came. */
+extern uint32_t h2fx_reset[H2FX_MAX_STREAMS];
 /* The value of response header <name> on stream id, NULL when it did not
  * arrive. Regular headers only, the first 16 of a stream, values under 256
  * bytes. */
@@ -95,6 +98,9 @@ int32_t h2fx_submit_req(const char *path, const char *content_type,
                         const char *conv_id, const char *model,
                         const uint8_t *body, size_t len);
 
+/* The X-Api-Key the client sends with each request (NULL: no such header). */
+extern const char *h2fx_api_key;
+
 /* A pool of n_eps endpoints 10.0.9.(i+1):8000+i keyed key, linked to the
  * rule; h2fx_fini unlinks and frees it. */
 proxy_epval_t *h2fx_pool(const char *key, int n_eps);
@@ -105,6 +111,11 @@ void h2fx_pool_unlink(proxy_epval_t *p);
 /* The product's decisions, set by the test. */
 extern proxy_epval_t *h2fx_lpm;   /* find_endpoint_lpm's answer */
 extern int h2fx_lpm_calls;
+/* sp_route_gate_pool's answer (NULL: the listener's first pool), and the
+ * host, path and body model it was last asked with. */
+extern proxy_epval_t *h2fx_gate;
+extern int h2fx_gate_calls;
+extern char h2fx_gate_host[256], h2fx_gate_path[256], h2fx_gate_body_model[128];
 extern void (*h2fx_admit)(const ai_gw_req_ctx_t *req, ai_gw_admit_result_t *res);
 extern int h2fx_admit_calls;      /* NULL hook: unmetered */
 extern int (*h2fx_l7)(proxy_fd_ent_t *pfe, proxy_map_ent_t *ent,
@@ -114,14 +125,15 @@ extern int (*h2fx_chwbl)(proxy_epval_t *epv, llm_prefix_key_t *key, int *ep);
                                   /* NULL hook: aborts (not reached) */
 
 /* The fake backends, in connect order. */
-#define H2FX_MAX_BACKENDS 16
+#define H2FX_MAX_BACKENDS 96
 #define H2FX_BODY_CAP (1 << 16)
 typedef struct {
-  int gw_fd;                /* the gateway's end, the leg's fd */
+  int gw_fd;                /* the gateway's end, the leg's fd; -1 once the gateway gave the leg up */
   int fd;                   /* the backend's end */
   nghttp2_session *srv;
   int32_t stream;           /* the last stream the backend saw opened */
   int streams;              /* streams opened */
+  int api_keys;             /* of them, those that carried X-Api-Key */
   int end_stream;           /* the last stream's request ended */
   size_t body_len;          /* the last stream's request body */
   uint8_t body[H2FX_BODY_CAP];
@@ -130,6 +142,8 @@ typedef struct {
 extern h2fx_backend_t h2fx_be[H2FX_MAX_BACKENDS];
 extern int h2fx_n_be;
 extern int h2fx_connect_calls;
+extern int h2fx_connect_refuse;   /* the next connects fail while it is set */
+extern int h2fx_legs_given_up;    /* legs the gateway ended itself (proxy_notify_delete_fd) */
 extern int32_t h2fx_be_window;    /* the stream window the next backend advertises */
 /* A body above H2FX_BODY_CAP fails the backend's assert, unless a test that
  * sends one opts in here: the backend then keeps the first H2FX_BODY_CAP

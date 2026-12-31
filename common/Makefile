@@ -640,7 +640,23 @@ check_local_answers:
 check_creq_refuse_order:
 	python3 check_creq_refuse_order.py --self-test
 	CC="$(CC)" python3 test_creq_owed_latch.py
+	CC="$(CC)" python3 test_multi_read_refusal.py
+	$(MAKE) test_multi_read_served
+	./test_multi_read_served
 	$(MAKE) test_pfec
+
+# Several requests in one read on a rule that declares api_key_auth: the proxy
+# itself over loopback, with stand-ins for the credential store and the quota.
+MULTI_READ_OBJS = log.o sockproxy.o sockproxy_metrics.o sockproxy_routing.o sockproxy_json.o sockproxy_trace.o \
+  sockproxy_cache.o sockproxy_lb.o sockproxy_health.o sockproxy_ssl.o sockproxy_conn.o sockproxy_ep.o sockproxy_http.o \
+  sockproxy_notifier.o sockproxy_ktls.o sockproxy_h2.o sockproxy_ai_security.o sockproxy_ai_admit.o sockproxy_ai_bench.o \
+  sockproxy_fc.o notify.o picohttpparser.o llhttp.o httpapi.o http.o sockproxy_pd.o sockproxy_pd_core.o \
+  sockproxy_refusal.o sockproxy_pd_vllm.o sockproxy_pd_sglang.o sockproxy_pd_trtllm.o sockproxy_pd_trie.o \
+  sockproxy_radix.o sockproxy_radix_scan.o sockproxy_radix_route.o sockproxy_pd_terminal.o sockproxy_kv_exact.o \
+  sockproxy_sync.o sockproxy_l7policy.o sockproxy_locktrace.o sockproxy_hc.o sockproxy_hold.o sockproxy_epp.o \
+  sockproxy_qsbr.o sockproxy_pool.o sockproxy_ai_gw_stub.o $(TRACE_OBJS) $(PII_OBJS) $(MTLS_OBJS)
+test_multi_read_served: test_multi_read_served.c $(MULTI_READ_OBJS)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -o $@ $^ -I. -lpthread -lnghttp2 -lssl -lcrypto
 
 # A refusal that ends the client's connection latches it: no later read of
 # that client is parsed or relayed.
@@ -932,6 +948,37 @@ test_h2_radix: test_h2_radix.c $(H2FX_DEPS)
 .PHONY: test_h2radix
 test_h2radix: test_h2_radix
 	ASAN_OPTIONS=detect_leaks=1 ./test_h2_radix
+
+# A stream is checked, counted and limited by its own rule on a listener with
+# more than one. The strips are the product's (sockproxy_ai_security.c).
+test_h2_gate_rule: test_h2_gate_rule.c $(H2FX_DEPS) sockproxy_ai_security.c sockproxy_ai_security.h
+	$(H2FX_LINK) -o $@ test_h2_gate_rule.c sockproxy_ai_security.c $(H2FX_SRCS) sockproxy_h2_asan.o \
+		-lnghttp2 -lssl -lcrypto -lpthread
+
+.PHONY: test_h2gaterule
+test_h2gaterule: test_h2_gate_rule
+	ASAN_OPTIONS=detect_leaks=1 ./test_h2_gate_rule
+
+# An HTTP/2 client connection reaches more backend connections over its life
+# than it has slots: an idle one makes room, one with a stream never does.
+test_h2_slots: test_h2_slots.c $(H2FX_DEPS)
+	$(H2FX_LINK) -o $@ test_h2_slots.c $(H2FX_SRCS) sockproxy_h2_asan.o \
+		-lnghttp2 -lssl -lcrypto -lpthread
+
+.PHONY: test_h2slots
+test_h2slots: test_h2_slots
+	rc=0; for c in versions pairs tls choice queued busy refused answered; do \
+	  ASAN_OPTIONS=detect_leaks=1 ./test_h2_slots $$c || rc=1; done; exit $$rc
+
+# The endpoint of an HTTP/2 stream by the rule's own selection: weights, and
+# a turn of its own for each rule.
+test_h2_weights: test_h2_weights.c $(H2FX_DEPS)
+	$(H2FX_LINK) -o $@ test_h2_weights.c $(H2FX_SRCS) sockproxy_h2_asan.o \
+		-lnghttp2 -lssl -lcrypto -lpthread
+
+.PHONY: test_h2weights
+test_h2weights: test_h2_weights
+	ASAN_OPTIONS=detect_leaks=1 ./test_h2_weights
 
 # The HTTP/2 answers the gateway writes itself (the eight-field refusal, the
 # 401, each read and each reset with its body still queued) and the strip of a
@@ -1729,7 +1776,7 @@ test_sync: test_sockproxy_sync_emit
 
 clean:
 	rm -f test_pd_request_limit_bin test_pd_refusal_bin
-	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_fetls_state test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_fwd_for test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle
+	rm -f *.o *.d test_pd_finish test_sockproxy_mcp_rr test_sockproxy_mcp test_sockproxy_mcp_capture test_l2_reflection test_admit_response test_request_id test_request_id_join test_pd_rewriter test_pd_cache_aware test_kv_exact test_model_routing test_conv_pool_alias test_conv_pool_alias_via_sockproxy test_ep_health_pool test_doca_root_v2 test_fdb_counter test_h2_route_ref test_h2_end_log test_sockproxy_sync_emit test_h2_inject test_ai_security test_in_ifindex test_log_ring test_cookie test_fc_gate test_fc_queue test_fc_adapt test_pd_leak test_pd_complete test_resp_framing test_pd_admission test_pd_ctrl test_pd_ids test_stream_fallback test_hc_metrics test_hold_core test_backend_tls test_fetls_state test_hdr_deadline test_hdr_deadline_tsan test_parser_once test_parser_once_tsan test_fe_limit test_pdi_rmatch test_cache_mark_bin test_abandon_bin test_creq_block test_fwd_for test_refusal_mark test_conv_hdr test_corr_capture test_ai_gw_stub_proto test_h2_corr test_obj_hint test_resp_head_assemble test_h2_leg_end test_h2_hold test_h2_slots test_h2_weights test_force_close test_h2_deny_free test_h2_resp_mark test_h2_deny_leak test_fc_band_ttl test_fc_band_wrr test_llmd test_pd_reservation test_pd_queue_generation test_pd_retry_lifecycle test_multi_read_served
 
 # Phase 93-06 build-hygiene (see DEPFLAGS above): pull in the gcc-generated header
 # dependency files so any header edit forces the correct recompiles. `-include` with
