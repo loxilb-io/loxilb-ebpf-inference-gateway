@@ -3678,13 +3678,17 @@ proxy_frontend_ctx_swap(proxy_map_ent_t *ent, void *nctx, struct proxy_fectx_rec
  *
  * The frontend context taken out of service is given up after a grace period
  * (proxy_frontend_ctx_swap). The backend context goes on the retired list, as
- * it does when a policy is replaced. */
+ * it does when a policy is replaced.
+ *
+ * A listener that has had no rule for SP_HELD_EMPTY_MS has lost its socket too
+ * (sockproxy_held_conn.h): the rule that comes back then opens another one. */
 struct proxy_takeover {
   void *ssl_ctx;                      /* NULL: the rule does not terminate TLS */
   struct fetls_installed fe_tls;      /* what ssl_ctx verifies clients with */
   struct proxy_fectx_reclaim *fe_reclaim; /* gives up the frontend context in service */
   void *ssl_epctx;                    /* NULL: the rule does not re-encrypt */
   struct proxy_retired_ctx *retire;   /* holds the backend context in service */
+  int lsd;                            /* 0: no socket opened */
 };
 
 static void
@@ -3696,6 +3700,9 @@ proxy_takeover_drop(struct proxy_takeover *t)
     SSL_CTX_free(t->ssl_epctx);
   }
   free(t->retire);
+  if (t->lsd > 0) {
+    close(t->lsd);
+  }
   memset(t, 0, sizeof(*t));
 }
 
@@ -3734,6 +3741,54 @@ proxy_takeover_prepare(proxy_map_ent_t *ent, proxy_arg_t *arg, struct proxy_take
       return PROXY_ADD_ETLS;
     }
   }
+  if (ent->val.main_fd <= 0) {
+    t->lsd = proxy_sock_init(ent->key.xip, ent->key.xport, ent->key.protocol,
+                             arg->ha_listener_freebind);
+    if (t->lsd <= 0) {
+      log_error("sockproxy : %s:%u sock-init failed",
+          inet_ntoa(*(struct in_addr *)&ent->key.xip), ntohs(ent->key.xport));
+      proxy_takeover_drop(t);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* PROXY_LOCK held. The socket that prepare opened, if it opened one, goes into
+ * service: its entry is linked, registered and counted as in proxy_add_entry.
+ * On a failure the socket is still the takeover's, whose drop closes it. */
+static int
+proxy_listener_reopen(proxy_map_ent_t *ent, proxy_arg_t *arg, struct proxy_takeover *t)
+{
+  proxy_fd_ent_t *fd_ctx;
+
+  if (t->lsd <= 0) {
+    return 0;
+  }
+  fd_ctx = pfe_alloc();
+  if (fd_ctx == NULL) {
+    return -ENOMEM;
+  }
+  fd_ctx->head = ent;
+  proxy_fdlist_link(ent, fd_ctx, "listener");
+  fd_ctx->stype = PROXY_SOCK_LISTEN;
+  fd_ctx->fd = t->lsd;
+  fd_ctx->seltype = arg->select;
+  if (arg->affinity_type > PROXY_AFFINITY_NONE) {
+    fd_ctx->seltype = PROXY_SEL_STICKY;
+  }
+  if (notify_add_ent_listener(proxy_struct->ns, t->lsd, NOTI_TYPE_IN|NOTI_TYPE_HUP,
+                              fd_ctx, fd_ctx->gen)) {
+    log_error("sockproxy : %s:%u notify failed",
+        inet_ntoa(*(struct in_addr *)&ent->key.xip), ntohs(ent->key.xport));
+    proxy_reset_fd_list(ent, fd_ctx);
+    fd_ctx->head = NULL;
+    pfe_recycle(fd_ctx);
+    return -1;
+  }
+  fd_ctx->used++;
+  ent->val.main_fd = t->lsd;
+  t->lsd = 0;
   return 0;
 }
 
@@ -4044,6 +4099,9 @@ proxy_get_backend_tls_state(proxy_ent_t *key, struct proxy_betls_state *out)
     if (!cmp_proxy_ent(&ent->key, key)) {
       continue;
     }
+    if (ent->val.main_fd <= 0) {
+      break;
+    }
     out->have_epssl = ent->val.ssl_epctx != NULL;
     out->verify = ent->val.be_tls.verify;
     out->client_cert_loaded = ent->val.be_tls.client_cert_loaded;
@@ -4072,6 +4130,9 @@ proxy_get_frontend_tls_state(proxy_ent_t *key, struct proxy_fetls_state *out)
   for (ent = proxy_struct->head; ent; ent = ent->next) {
     if (!cmp_proxy_ent(&ent->key, key)) {
       continue;
+    }
+    if (ent->val.main_fd <= 0) {
+      break;
     }
     const struct fetls_installed *in = &ent->val.fe_tls;
 
@@ -4593,8 +4654,11 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
 
         /* Workers find the pool once the index is published. Should it not
          * be built, the pool leaves the table again and goes the way of a
-         * deleted one, so the rule is neither served nor listed. */
-        if (sp_pool_link(ent, tepval) != 0) {
+         * deleted one, so the rule is neither served nor listed. A listener
+         * without a socket gets its new one first; should the index fail
+         * after that, it still has no rule and the 1 Hz pass closes it. */
+        if (proxy_listener_reopen(ent, arg, &takeover) != 0 ||
+            sp_pool_link(ent, tepval) != 0) {
           sp_pool_unlinked(tepval);
           proxy_takeover_drop(&takeover);
           PROXY_UNLOCK();
@@ -5043,8 +5107,8 @@ proxy_add_entry(proxy_ent_t *new_ent, proxy_arg_t *arg)
 #endif /* HAVE_DP_GPU_ROUTING */
 
   /* Should the index not be built, the pool goes the way of a deleted one
-   * and the listener stays up with no pool, as after its last rule's
-   * delete: the caller is told, and nothing serves the rule. */
+   * and the listener stays up with no pool: the caller is told, and
+   * nothing serves the rule. */
   int ix_rc = sp_pool_link(node, tepval);
   if (ix_rc != 0)
     sp_pool_unlinked(tepval);
@@ -7761,7 +7825,9 @@ proxy_pdestroy(void *priv)
       return;
     }
 
-    if (pfe->fd == ent->val.main_fd) {
+    /* A listener without a socket has main_fd -1, and an entry that was
+     * closed already has fd -1: the two are not the same. */
+    if (ent->val.main_fd > 0 && pfe->fd == ent->val.main_fd) {
       is_listener = 1;
       fd_ent = ent->val.fdlist;
       while (fd_ent) {

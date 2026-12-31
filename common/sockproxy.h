@@ -848,7 +848,7 @@ typedef struct proxy_epval {
    * (dp_proxy_tacts.sockmap_en: 0=off, 1=both, 2=request-only, 3=response-only).
    * setup_proxy_path pairs a connection by the mode of the pool it was routed
    * to. proxy_val_t.sockmap_en is per VIP:port and outlives its rules (the
-   * listener is kept after the last rule is deleted), so it cannot tell a
+   * entry is kept after the last rule is deleted), so it cannot tell a
    * re-created rule, or one of several host-based rules, apart. */
   uint8_t sockmap_en;
 
@@ -869,11 +869,11 @@ struct proxy_retired_ctx {
 // Proxy value - contains per-proxy state
 typedef struct proxy_val {
   int proxy_mode;
-  int main_fd;
+  int main_fd;                       /* the listening socket; -1: closed, no rule */
   int have_ssl;
   int have_epssl;
   int sched_free;
-  /* Replaced in place when a rule takes over a kept listener, or when a
+  /* Replaced in place when a rule takes over an entry without rules, or when a
    * file the client certificate policy reads changes. Read it once per use;
    * a context taken out of service is given up after a grace period
    * (sockproxy_qsbr.h), so a reader that loaded it just before the swap

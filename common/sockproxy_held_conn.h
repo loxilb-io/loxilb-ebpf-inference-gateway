@@ -7,8 +7,9 @@
  * pool it was routed to.
  *
  * Deleting a rule takes its pool out of the listener's table, and a replace
- * that re-creates the pool does the same to the old one, but the listener and
- * its client connections stay. A connection keeps a reference to the pool it
+ * that re-creates the pool does the same to the old one, but the client
+ * connections stay, and for SP_HELD_EMPTY_MS the listening socket does too.
+ * A connection keeps a reference to the pool it
  * was routed to (pfe->epv) and its backend leg to that pool's endpoint. Its
  * next request used to ride that leg: it reached the deleted rule's endpoint,
  * past any gate the listener now has.
@@ -20,6 +21,7 @@
  *   sp_held_end_due()    whether a connection marked to end has been answered
  *   sp_held_conn_idle()  whether a connection counts as idle for the 1 Hz pass
  *   sp_held_idle_close() whether the 1 Hz pass ends an idle connection
+ *   sp_held_listener_close() whether the 1 Hz pass closes the listening socket
  *
  * Two guards keep a request off the old leg, each on its own path:
  *   - sp_held_boundary(), at the keep-alive boundary block, covers the reads
@@ -36,6 +38,7 @@
 #define __SOCKPROXY_HELD_CONN_H__
 
 #include <stdint.h>
+#include <netinet/in.h>
 
 /* What the client read does. */
 #define SP_HELD_RELAY      0  /* as before: the read goes on as it would have */
@@ -115,9 +118,10 @@ sp_held_conn_idle(const sp_held_conn_t *c)
 }
 
 /* How long a listener must have had no pool before the 1 Hz pass ends its
- * idle connections. A replace that re-creates a pool is a remove and a create
- * queued one after the other, so the listener is empty for the moment
- * between them; a pass landing there must leave the connections alone. */
+ * idle connections and closes its socket. A replace that re-creates a pool
+ * is a remove and a create queued one after the other, so the listener is
+ * empty for the moment between them; a pass landing there must leave the
+ * connections and the socket alone. */
 #define SP_HELD_EMPTY_MS 2000u
 
 /*
@@ -129,6 +133,20 @@ static inline int
 sp_held_idle_close(uint64_t empty_since_ms, uint64_t now_ms, int idle)
 {
   if (!idle || empty_since_ms == 0 || now_ms < empty_since_ms)
+    return 0;
+  return now_ms - empty_since_ms >= SP_HELD_EMPTY_MS;
+}
+
+/*
+ * protocol: the listener's; only a TCP listener is closed.
+ * main_fd:  its socket, not above 0 when it has none.
+ */
+static inline int
+sp_held_listener_close(int protocol, int main_fd, uint64_t empty_since_ms, uint64_t now_ms)
+{
+  if (protocol != IPPROTO_TCP || main_fd <= 0)
+    return 0;
+  if (empty_since_ms == 0 || now_ms < empty_since_ms)
     return 0;
   return now_ms - empty_since_ms >= SP_HELD_EMPTY_MS;
 }

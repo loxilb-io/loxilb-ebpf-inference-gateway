@@ -22,7 +22,18 @@ misplaced call still compiles:
      leg up (the parse phase gathers them, the boundary arm never sees
      them), it is the only thing that keeps such a request off the old leg;
   7. the pass's idle takes the framer's state: the give-up is recorded at
-     both refusals of creq_feed and cleared when a request is framed.
+     both refusals of creq_feed and cleared when a request is framed;
+  8. the pass closes a listener without a rule by its rule only: it shuts
+     the socket down, then forgets its number, and closes no fd itself;
+  9. a rule that returns to a closed listener gets its socket in the step
+     that can fail, says so when it cannot, and gives the socket back when a
+     later step fails;
+ 10. the listening entry of a socket opened again is linked, registered and
+     counted like the first one, before the rule's pool is published;
+ 11. both TLS read-backs report no listener while there is no socket;
+ 12. the teardown takes an fd for the listener's only while the listener has
+     a socket: an entry that was closed already has fd -1, and so has a
+     listener without one.
 
 Each check also runs on a mutated copy, where it must fail.
 """
@@ -42,6 +53,23 @@ def held_pass_block(health):
     """The 1 Hz pass's block for connections whose pool is gone."""
     m = re.search(r"/\* Client connections whose pool is gone.*?\n  \{\n(.*?)\n  \}\n", health, re.S)
     return m.group(1) if m else None
+
+
+def function(src, start):
+    """A function from its name at the start of a line to its closing brace."""
+    m = re.search(r"\n" + re.escape(start) + r"\(.*?\n\}\n", src, re.S)
+    return m.group(0) if m else ""
+
+
+def in_order(text, *parts):
+    """Every part is in the text, each one after the one before."""
+    at = 0
+    for p in parts:
+        at = text.find(p, at)
+        if at < 0:
+            return False
+        at += len(p)
+    return True
 
 
 def checks(srcs):
@@ -81,6 +109,29 @@ def checks(srcs):
                 pb is not None and "sp_held_conn_idle(" in pb and ".framing_lost" in pb and ".framed" in pb and
                 bool(feed) and feed.group(0).count("creq_framing_lost, 1,") == 2 and
                 bool(done) and "creq_framing_lost, 0," in done.group(0)))
+    close = re.search(r"if \(sp_held_listener_close\(held_node->key\.protocol, held_node->val\.main_fd,\s*empty_since, radix_now_ms\)\) \{(.*?)\n      \}\n", pb or "", re.S)
+    out.append(("the 1 Hz pass closes a listener without a rule by its rule only, and only shuts it down",
+                bool(close) and pb.count("main_fd = -1;") == 1 and pb.count("shutdown(held_node->val.main_fd") == 1 and
+                in_order(close.group(1), "shutdown(held_node->val.main_fd, SHUT_RDWR);", "held_node->val.main_fd = -1;") and
+                not re.search(forbidden, pb)))
+    prep, drop = function(http, "proxy_takeover_prepare"), function(http, "proxy_takeover_drop")
+    out.append(("a rule that returns to a closed listener gets a socket in the step that can fail, given back when a later one fails",
+                in_order(prep, "if (ent->val.main_fd <= 0) {", "t->lsd = proxy_sock_init(", "if (t->lsd <= 0) {",
+                         "sock-init failed", "proxy_takeover_drop(t);") and
+                in_order(drop, "if (t->lsd > 0) {", "close(t->lsd);")))
+    reopen, add = function(http, "proxy_listener_reopen"), function(http, "proxy_add_entry")
+    out.append(("the entry of a listener opened again is linked, registered and counted, before the pool is published",
+                in_order(reopen, "pfe_alloc()", "proxy_fdlist_link(ent, ", "->stype = PROXY_SOCK_LISTEN;",
+                         "notify_add_ent_listener(", "->used++;", "ent->val.main_fd = ") and
+                in_order(add, "proxy_takeover_prepare(ent, arg, &takeover)", "proxy_listener_reopen(ent, arg, &takeover)",
+                         "sp_pool_link(ent, tepval)")))
+    no_socket = "if (ent->val.main_fd <= 0) {\n      break;\n    }"
+    out.append(("both TLS read-backs report no listener while there is no socket",
+                all(in_order(function(http, f), "int ret = -ENOENT;", "cmp_proxy_ent(&ent->key, key)", no_socket, "ret = 0;")
+                    for f in ("proxy_get_backend_tls_state", "proxy_get_frontend_tls_state"))))
+    out.append(("clients of the address are not ended by the teardown of an entry that was closed already",
+                http.count("is_listener = 1;") == 1 and
+                "if (ent->val.main_fd > 0 && pfe->fd == ent->val.main_fd) {\n      is_listener = 1;" in http))
     return out
 
 
@@ -89,6 +140,13 @@ def mutate(srcs, f, old, new):
     assert old in s[f], (f, old)
     s[f] = s[f].replace(old, new, 1)
     return s
+
+
+def mutate_in(srcs, f, start, old, new):
+    """The same, in one function."""
+    body = function(srcs[f], start)
+    assert old in body, (f, start, old)
+    return mutate(srcs, f, body, body.replace(old, new, 1))
 
 
 def main():
@@ -135,6 +193,25 @@ def main():
         (5, "the dispatch's pool_gone reads another pool",
          lambda s: mutate(s, "sockproxy_http.c", ".pool_gone  = sp_pool_is_unlinked((proxy_epval_t *)pfe->epv),",
                           ".pool_gone  = sp_pool_is_unlinked(sp_pool_first((proxy_map_ent_t *)pfe->head)),")),
+        (7, "the pass closes a listener as soon as it has no rule",
+         lambda s: mutate(s, "sockproxy_health.c", "if (sp_held_listener_close(", "if (empty_since || sp_held_listener_close(")),
+        (7, "the pass keeps the number of the socket it shut down",
+         lambda s: mutate(s, "sockproxy_health.c", "held_node->val.main_fd = -1;", "")),
+        (7, "the pass closes the listening socket itself",
+         lambda s: mutate(s, "sockproxy_health.c", "shutdown(held_node->val.main_fd, SHUT_RDWR);", "close(held_node->val.main_fd);")),
+        (8, "a rule that returns gets no socket",
+         lambda s: mutate_in(s, "sockproxy_http.c", "proxy_takeover_prepare", "if (ent->val.main_fd <= 0) {", "if (0) {")),
+        (8, "the socket is not given back when a later step fails",
+         lambda s: mutate_in(s, "sockproxy_http.c", "proxy_takeover_drop", "close(t->lsd);", "")),
+        (9, "the entry of a listener opened again is not counted",
+         lambda s: mutate_in(s, "sockproxy_http.c", "proxy_listener_reopen", "->used++;", "->used;")),
+        (10, "the backend TLS read-back reports a closed listener",
+         lambda s: mutate_in(s, "sockproxy_http.c", "proxy_get_backend_tls_state", "if (ent->val.main_fd <= 0) {", "if (0) {")),
+        (10, "the frontend TLS read-back reports a closed listener",
+         lambda s: mutate_in(s, "sockproxy_http.c", "proxy_get_frontend_tls_state", "if (ent->val.main_fd <= 0) {", "if (0) {")),
+        (11, "a closed entry and a listener without a socket are taken for each other",
+         lambda s: mutate(s, "sockproxy_http.c", "if (ent->val.main_fd > 0 && pfe->fd == ent->val.main_fd) {",
+                          "if (pfe->fd == ent->val.main_fd) {")),
     ]
     for idx, what, mk in controls:
         try:
