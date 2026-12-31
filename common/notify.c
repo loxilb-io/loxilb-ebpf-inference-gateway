@@ -79,7 +79,8 @@ typedef struct notify_ent {
    * and restored by notify_rearm_paused. Reset with the registration. */
   uint8_t paused;
   uint32_t paused_events;
-  /* Which registration this is (reg_seq). gen cannot say: it counts per shell. */
+  /* Registrations made on this fd so far, never reset: which one this is.
+   * gen cannot say: it counts per shell. */
   uint32_t reg;
 } notify_ent_t;
 
@@ -127,7 +128,6 @@ typedef struct notify_ctx {
   pthread_rwlock_t lock;
   notify_ent_t earr[MAX_NOTIFY_FDS];
   int n_fds;
-  uint32_t reg_seq;   /* registrations made so far, under the lock */
   int thr_sel;
   int n_thrs;
   /* The listener shard. Listening sockets are polled by a worker of their
@@ -455,7 +455,7 @@ __notify_add_ent(void *ctx, int fd, notify_type_t type, void *priv, uint64_t gen
     return -EINVAL;
   }
 
-  ent->reg = ++nctx->reg_seq;
+  ent->reg++;
   rc = notify_ep_ctl(pctx, EPOLL_CTL_ADD, fd, ent->reg, events);
   if (rc < 0) {
     NOTI_UNLOCK(nctx);

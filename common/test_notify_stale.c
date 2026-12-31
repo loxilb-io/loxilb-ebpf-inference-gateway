@@ -89,7 +89,7 @@ static sem_t g_held, g_go;
 
 /* The replacement the first dispatched of g_pair[] makes, once a row. */
 static atomic_int g_armed;
-static conn_t *g_pair[2];
+static conn_t *_Atomic g_pair[2]; /* a late callback reads it as a row sets it */
 static int g_replace_self;
 static int g_pin_fd;
 static conn_t *g_new;
