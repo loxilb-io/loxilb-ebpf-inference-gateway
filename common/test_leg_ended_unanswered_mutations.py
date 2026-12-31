@@ -2,8 +2,8 @@
 """Each mutation of the 502 for a leg ending before any answer must turn
 test_leg_ended_unanswered.py red: a dropped guard (kernel answers, P/D rule,
 P/D in flight, HTTP/2, drain leg, whole request, answer begun, status,
-record, a named end, AI gateway, the mark of a leg taken from the backend
-pool), a missing TLS shutdown, the call moved
+record, a named end), the 502 kept from a plain rule's leg that was not taken
+from the backend pool, a missing TLS shutdown, the call moved
 under PROXY_LOCK or dropped from proxy_pdestroy, and the count of that 502
 made for a leg that was not taken from the pool, here and in the TLS leg's
 function."""
@@ -11,7 +11,6 @@ import os, subprocess, sys, tempfile
 from pathlib import Path
 root = Path(__file__).resolve().parent; h = (root / 'sockproxy_http.c').read_text()
 G = '''  if (!client || client->odir != 0 || client->fd <= 0 ||
-      !bepool_unanswered_502(client->ai_gw_mode != 0, pfe->bepool_taken) ||
       client->pd_rule || client->pd_phase != PD_PHASE_NONE ||
       client->h2_session || client->resp_kernel) {'''
 R = '''  if (client->metric_req_start_ns > 0 && !client->metric_ai_recorded &&
@@ -35,8 +34,8 @@ muts = {
  'a P/D rule gets a 502': (G, G.replace('      client->pd_rule || ', '      ')),
  'a P/D request in flight gets a 502': (G, G.replace('client->pd_phase != PD_PHASE_NONE ||\n', '\n')),
  'an HTTP/2 client gets a 502': (G, G.replace('client->h2_session || ', '')),
- 'not AI gateway gets a 502': (G, G.replace('      !bepool_unanswered_502(client->ai_gw_mode != 0, pfe->bepool_taken) ||\n', '')),
- 'a leg taken from the pool gets no 502': (G, G.replace('pfe->bepool_taken', '0')),
+ 'a plain rule gets no 502 for a leg not taken from the pool':
+     (G, G.replace('client->pd_rule ||', '(!client->ai_gw_mode && !pfe->bepool_taken) || client->pd_rule ||')),
  'a drain leg answers the client': ('  if (pfe->odir != 1 || pfe->pd_sg_drain || pfe->n_rfd <= 0) {',
                                     '  if (pfe->odir != 1 || pfe->n_rfd <= 0) {'),
  'a request not yet whole gets a 502': (R, R.replace('client->metric_req_start_ns > 0 && ', '')),
