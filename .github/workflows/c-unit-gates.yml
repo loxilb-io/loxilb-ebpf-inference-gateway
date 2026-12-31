@@ -244,6 +244,9 @@ jobs:
       - name: Holding a half-closed client (gate, settle, end classification, idle bound, arming)
         run: make -C common test_hold
 
+      - name: A collected event is not handed to a new connection that took its closed fd's number (real notifier, ASan + UBSan)
+        run: make -C common test_nstale
+
       - name: Every fd arming goes through sp_notify_arm (source invariant)
         run: make -C common check_notify_arm
 
