@@ -9271,11 +9271,11 @@ proxy_backend_leg_unanswered(proxy_fd_ent_t *pfe, int ssl_error,
 }
 
 /* A backend leg going away under the whole HTTP/1.1 request it was to answer,
- * before any answer, on an AI-gateway rule that is not P/D, or on any rule
- * when the leg was taken from the pool (bepool_unanswered_502): the client is
- * told what a refused connect tells it, a 502, and the request is recorded
- * completed with that status, as the TLS leg's failure is
- * (proxy_backend_leg_unanswered). Without it the client got the bare close.
+ * before any answer, on any rule that is not P/D: the client is told what a
+ * refused connect tells it, a 502, and the request is recorded completed with
+ * that status, as the TLS leg's failure is (proxy_backend_leg_unanswered).
+ * Without it the client got the bare close. A stream relayed as not HTTP has
+ * no request begun (metric_req_start_ns) and keeps the close.
  * A P/D leg's end is answered by the P/D paths with their own status, and
  * HTTP/2 answers its streams in proxy_h2_backend_leg_end.
  *
@@ -9297,7 +9297,6 @@ proxy_backend_leg_ended_unanswered(proxy_fd_ent_t *pfe)
   }
   client = pfe->rfd_ent[0];
   if (!client || client->odir != 0 || client->fd <= 0 ||
-      !bepool_unanswered_502(client->ai_gw_mode != 0, pfe->bepool_taken) ||
       client->pd_rule || client->pd_phase != PD_PHASE_NONE ||
       client->h2_session || client->resp_kernel) {
     return;

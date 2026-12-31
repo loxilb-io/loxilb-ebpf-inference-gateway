@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A backend leg that goes away under the whole HTTP/1.1 request it was to
-answer, before any answer, on an AI-gateway rule that is not P/D: the client
+answer, before any answer, on any rule that is not P/D: the client
 gets the 502 a refused connect gives it, once, and the request is recorded by
 proxy_send_backend_unreachable_forwarded (completed, 502, named by the ID the
 request was forwarded under), as the TLS leg's failure is.
@@ -16,11 +16,8 @@ Nothing is sent, and the teardown's rule decides the record, when:
   - no whole request reached the gate, an answer already began, a status or
     a record already accounts for the request, or a reaper or stall named
     the end;
-  - the rule is not AI-gateway and the leg was not taken from the backend
-    pool, or the client has no socket.
-On a rule that is not AI-gateway a leg taken from the pool, until it is
-parked again, is answered the same 502 under the same conditions
-(bepool_unanswered_502, cut out of sockproxy_be_pool.h).
+  - the client has no socket.
+A leg taken from the pool and one opened for the request are answered alike.
 A TLS client is also told the stream ended (SSL_shutdown).
 
 global_stats.bepool_unanswered counts the 502 sent for a leg taken from the
@@ -43,7 +40,6 @@ def body(src, start):
 
 fn = body(http, 'static void\nproxy_backend_leg_ended_unanswered(')
 tls_fn = body(http, 'static int\nproxy_backend_leg_unanswered(')
-rule = body((root / 'sockproxy_be_pool.h').read_text(), 'static inline int\nbepool_unanswered_502(')
 pd = body(http, 'void\nproxy_pdestroy(')
 call = pd.find('  proxy_backend_leg_ended_unanswered(pfe);\n')
 lock = pd.find('  PROXY_LOCK();\n')
@@ -86,11 +82,11 @@ static void proxy_backend_leg_name(proxy_fd_ent_t *l, proxy_fd_ent_t *c, char *o
 }
 /* The product's sender for a request already forwarded, as
  * test_backend_failure_audit.py runs it: the 502 is written with the ID the
- * request was forwarded under, the status latched and the request recorded
- * completed. Called with the client's lock held. */
+ * request was forwarded under, the status latched and, on an AI-gateway rule,
+ * the request recorded completed. Called with the client's lock held. */
 static int proxy_send_backend_unreachable_forwarded(proxy_fd_ent_t *p, const char *d) {
   (void)d; assert(p->locked); assert(p->odir == 0);
-  sent++; p->metric_response_status = 502; p->metric_ai_recorded = 1; return 0;
+  sent++; p->metric_response_status = 502; if (p->ai_gw_mode) p->metric_ai_recorded = 1; return 0;
 }
 static void cresp_note_local_answer(proxy_fd_ent_t *p) { p->started = 1; }
 static int SSL_shutdown(void *s) { (void)s; shut++; return 0; }
@@ -135,12 +131,16 @@ int main(void) {
   NONE("a status already sent", cl.metric_response_status = 200);
   NONE("already recorded", cl.metric_ai_recorded = 1);
   NONE("a reaper named the end", cl.end_cause = 6);
-  NONE("not AI gateway", cl.ai_gw_mode = 0);
+  reset(); cl.ai_gw_mode = 0;
+  proxy_backend_leg_ended_unanswered(&leg);
+  printf("  %-44s -> %d 502(s), status %d, recorded %d, counted %d\n", "not AI gateway, leg not taken from the pool",
+         sent, cl.metric_response_status, cl.metric_ai_recorded, COUNTED);
+  if (sent != 1 || cl.metric_response_status != 502 || cl.metric_ai_recorded || COUNTED != 0) bad = 1;
   reset(); cl.ai_gw_mode = 0; leg.bepool_taken = 1;
   proxy_backend_leg_ended_unanswered(&leg);
   printf("  %-44s -> %d 502(s), status %d, recorded %d\n", "not AI gateway, leg taken from the pool",
          sent, cl.metric_response_status, cl.metric_ai_recorded);
-  if (sent != 1 || cl.metric_response_status != 502 || !cl.metric_ai_recorded) bad = 1;
+  if (sent != 1 || cl.metric_response_status != 502 || cl.metric_ai_recorded) bad = 1;
   printf("  %-44s -> counted %d\n", "not AI gateway, leg taken from the pool", COUNTED);
   if (COUNTED != 1) bad = 1;
   reset();
@@ -170,7 +170,7 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory() as d:
     src = Path(d) / 'test.c'
-    src.write_text(prefix + rule + fn + tls_fn + test)
+    src.write_text(prefix + fn + tls_fn + test)
     cc = os.environ.get('CC', 'cc')
     subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-unused-parameter', '-fsanitize=address,undefined',
