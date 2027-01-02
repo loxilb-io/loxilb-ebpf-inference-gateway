@@ -497,6 +497,16 @@ restart:
            * close until the response is done (proxy_sock_read_err). */
           hc_fin_seen(pfe, HC_ENTRY_CONNECT_WAIT, 0);
           notify_disarm_ent(proxy_struct->ns, fd);
+        } else if (pfe->creq_held && sp_hold_applies(pfe)) {
+          /* Its next request waits for the answer before it, and the rule
+           * answers a client that half-closed: nothing is shut, and the
+           * request, then the FIN, are read once that answer is out. */
+          PROXY_ENT_LOCK(pfe);
+          if (pfe->cache_head)
+            sp_notify_arm(proxy_struct->ns, fd, NOTI_TYPE_OUT, pfe, pfe->gen);
+          else
+            notify_disarm_ent(proxy_struct->ns, fd);
+          PROXY_ENT_UNLOCK(pfe);
         } else {
           /* A paused CLIENT (parked upload / admission park) half-closed:
            * nothing is owed to a departing client — keep the historic

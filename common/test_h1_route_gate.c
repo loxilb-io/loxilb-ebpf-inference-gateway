@@ -182,7 +182,9 @@ conn_init(conn_t *c)
  * gateway types: begin, the buffer-start latch, execute, on an error re-init
  * and read_end(0), else read_end(1). The gate's call and its `fresh`
  * argument copy the parse phase in handle_client_data. A change to one is a
- * change to the other. body_at_head_row pins the `finish` term of `fresh`;
+ * change to the other. Not copied: where requests are taken one at a time a
+ * read ends with its request (sp_h1_cut_read; test_multi_read_refusal.py).
+ * body_at_head_row pins the `finish` term of `fresh`;
  * no row pins its parsed_off term (see the comment at the product line). */
 static void
 client_read_(conn_t *c, const char *rd, size_t len, int relayed)

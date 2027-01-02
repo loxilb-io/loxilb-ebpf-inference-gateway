@@ -667,6 +667,7 @@ proxy_xmit_cache(proxy_fd_ent_t *ent)
 
       sp_notify_arm(proxy_struct->ns, ent->fd,
             NOTI_TYPE_IN|NOTI_TYPE_HUP, ent, ent->gen);
+      sp_h1_hold_done(ent);
 
 #if defined(HAVE_SOCKOPS)
       /* A backend send cache that held part of the forwarded request is empty

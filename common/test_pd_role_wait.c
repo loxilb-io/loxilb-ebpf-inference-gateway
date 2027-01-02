@@ -153,6 +153,9 @@ static int proxy_origin_trusted_hops(proxy_fd_ent_t *p) { (void)p; return 0; }
 static void cresp_note_local_answer(proxy_fd_ent_t *p) { (void)p; }
 static void sp_h1_kept_request_reset(proxy_fd_ent_t *p) { (void)p; }
 static void sp_client_refused_close(proxy_fd_ent_t *p) { (void)p; }
+#define PROXY_ENT_LOCK(e) ((void)(e))
+#define PROXY_ENT_UNLOCK(e) ((void)(e))
+static void sp_h1_hold_done(proxy_fd_ent_t *p) { (void)p; }
 
 #include "test_pd_role_wait.gen.c"
 

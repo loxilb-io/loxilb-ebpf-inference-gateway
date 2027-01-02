@@ -1251,6 +1251,11 @@ struct proxy_fd_ent {
   creq_block_t cresp_blk;            // the same for a backend read and its response, kept by the response framer
   creq_block_t creq_blk;             // where the last client read stands in its request (sockproxy_creq_block.h)
   uint8_t  creq_not_http;             // the stream was relayed as not HTTP from its first byte (creq_framing_verdict)
+  uint8_t *creq_rest;                // a read's bytes past its request's end, taken before the socket is read (sp_h1_cut_read)
+  uint32_t creq_rest_off, creq_rest_len;
+  uint32_t creq_take;                // bytes of the last read that belong to its request
+  uint8_t  creq_held;                // not read: the next request waits for the answer owed (sp_h1_hold_next)
+  uint8_t  cresp_lost;               // an answer could not be framed: its end will not be seen
   /* A connection whose pool is gone (sockproxy_held_conn.h). Set on the
    * client's worker: creq_fwd_at_read before each read is framed, the rest
    * when a read is not relayed (held_end under this entry's lock). Read by

@@ -320,6 +320,8 @@ sp_pool_index_publish(proxy_map_ent_t *ent)
         ix->n_wildcard++;
       if (n > 1 && p->ai_gw_mode)
         ix->gates_by_request = 1;
+      if (p->pd_disagg_enabled || p->mcp_stateless || p->sockmap_en)
+        ix->no_hold = 1;
       const char *m = strchr(p->ephash_key, '|');   /* "host|path|model" */
       if (p->ai_gw_mode || (m && (m = strchr(m + 1, '|')) && m[1]))
         ix->n_model_ai++;

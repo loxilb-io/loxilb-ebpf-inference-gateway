@@ -123,6 +123,13 @@ hold_record_end(proxy_fd_ent_t *c, enum sp_hold_end e)
 }
 
 int
+sp_hold_applies(const proxy_fd_ent_t *pfe)
+{
+  return !pfe->ssl && hold_mode_is_hold((const proxy_epval_t *)pfe->epv) &&
+         atomic_load_explicit(&hold_allowed, memory_order_relaxed) != 0;
+}
+
+int
 sp_notify_arm(void *ns, int fd, notify_type_t type, proxy_fd_ent_t *pfe, uint64_t gen)
 {
   if (sp_eof_held(pfe)) {
