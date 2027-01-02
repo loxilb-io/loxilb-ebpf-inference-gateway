@@ -8,8 +8,8 @@
  * path or model per listener. Only the credential store and the token quota
  * are stand-ins. The backend records every byte that reaches it.
  *
- * Which rules serve such a read and which refuse it: sp_rule_one_request_a_read
- * in sockproxy_http.c. */
+ * Which listeners take the requests one at a time, each answered before the
+ * next is looked at: sp_h1_one_at_a_time in sockproxy_http.c. */
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -298,7 +298,7 @@ dial(uint16_t port)
 static void
 answers(int fd, int want, char *out, size_t cap, int *eof)
 {
-  char b[8192];
+  char b[32768];
   size_t n = 0;
   double end = now() + 5;
 
@@ -437,6 +437,63 @@ backend_bytes(void)
   return n;
 }
 
+static int
+backend_count(const char *text)
+{
+  int n = 0;
+
+  pthread_mutex_lock(&seen_lock);
+  for (size_t i = 0; i + strlen(text) <= seen_len; i++)
+    n += !strncasecmp(seen + i, text, strlen(text));
+  pthread_mutex_unlock(&seen_lock);
+  return n;
+}
+
+/* On an open connection: n requests are answered 200, then the next one gets
+ * `code` and the connection ends. `code` is "" where the next one has not all
+ * arrived: no more is answered and the connection stays open. The backend has
+ * the n requests, with `bodies` (NULL: a part of the next one is there too),
+ * no credential, and no token claim is left open. `rest` as in refused_on. */
+static void
+in_turn_on(int fd, const char *name, const char *sent, const char *rest, int n,
+           const char *code, const char *bodies)
+{
+  char st[64], want[64] = "", what[320];
+  int eof, more, reqs, k, same, creds, open;
+
+  put(fd, sent);
+  if (rest) {
+    usleep(100000);
+    put(fd, rest);
+  }
+  for (int i = 0; i < n; i++)
+    strcat(want, "200 ");
+  if (*code)
+    strcat(strcat(want, code), " ");
+  answers(fd, n + (*code != 0), st, sizeof(st), &eof);
+  more = !eof && poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, 500) > 0;
+  backend_saw(&reqs, "X-Api-Key:", &k, bodies ? bodies : "", &same);
+  creds = backend_count("X-Api-Key:") + backend_count("Authorization:");
+  close(fd);
+  usleep(50000);
+  open = claims_settle();
+  snprintf(what, sizeof(what), "answers %s(want %s) %s (want %s), backend: %d requests (want %d), "
+           "bodies %s, %d credentials, %d token claims left open", st, want,
+           eof ? "closed" : more ? "MORE SENT" : "open", *code ? "closed" : "open", reqs, n,
+           !bodies ? "not compared" : same ? "as sent" : "CHANGED", creds, open);
+  row(!strcmp(st, want) && eof == (*code != 0) && !more && reqs == n && (same || !bodies) &&
+      !creds && !open, name, what);
+}
+
+/* The same as a connection's first read. */
+static void
+in_turn(uint16_t port, const char *name, const char *sent, const char *rest, int n,
+        const char *code, const char *bodies)
+{
+  forget();
+  in_turn_on(dial(port), name, sent, rest, n, code, bodies);
+}
+
 /* On an open connection: one answer `code` (none when it is ""), the
  * connection ended, no byte more at the backend, and no token claim left
  * open. `rest`, if any, is sent as a second read. */
@@ -487,6 +544,7 @@ _Static_assert(sizeof(BODY) - 1 == 42, "the Content-Length below");
 #define GET(h)  "GET /v1/models HTTP/1.1\r\nHost: h\r\n" h "\r\n"
 #define KEY     "X-Api-Key: valid\r\n"
 #define LIMITED "X-Api-Key: limited\r\n"
+#define WRONG   "X-Api-Key: wrong\r\n"
 #define BEARER  "Authorization: Bearer valid\r\n"
 #define TOKEN   "Authorization: Bearer token\r\n"
 /* A body whose lines look like a head with a key in it. */
@@ -500,59 +558,17 @@ _Static_assert(sizeof(TRAP) - 1 == 58, "the Content-Length below");
 #define CHUNKED(type, h) "POST /v1/completions HTTP/1.1\r\nHost: h\r\nContent-Type: " type \
                 "\r\nTransfer-Encoding: chunked\r\n" h "\r\n"
 
-/* A last request whose body is cut over two reads. With SSE mode, on a rule
- * that does not enforce api_key_auth, the answers are 200 and 400. That is
- * the answer of v0.9.9.2's code as well, kept here unchanged. A rule that
- * enforces refuses the read (unfinished_last). */
+/* A last request whose body is cut over two reads. */
 #define CUT_HEAD(h) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n" \
                     "Content-Type: application/json\r\nContent-Length: 42\r\n" h "\r\n"
 #define CUT_FIRST POST(KEY) CUT_HEAD(KEY) "{\"model\":\"m\","
 #define CUT_REST  "\"max_tokens\":8,\"prompt\":\"hi\"}"
 
-static int
-backend_count(const char *text)
-{
-  int n = 0;
-
-  pthread_mutex_lock(&seen_lock);
-  for (size_t i = 0; i + strlen(text) <= seen_len; i++)
-    n += !strncasecmp(seen + i, text, strlen(text));
-  pthread_mutex_unlock(&seen_lock);
-  return n;
-}
-
-/* declared: the rule declares api_key_auth, so the credentials are its own.
- * On one that does not they are the client's and are not looked at. */
-static void
-cut_last_body(uint16_t port, const char *rule, int declared)
-{
-  char st[64], name[160], what[200];
-  int fd = dial(port), eof, k, a;
-
-  forget();
-  put(fd, CUT_FIRST);
-  usleep(100000);
-  put(fd, CUT_REST);
-  answers(fd, 2, st, sizeof(st), &eof);
-  close(fd);
-  k = declared ? backend_count("X-Api-Key:") : 0;
-  a = declared ? backend_count("Authorization:") : 0;
-  snprintf(name, sizeof(name), "%s: a last request whose body has arrived in part: "
-           "the answer of v0.9.9.2's code, kept unchanged", rule);
-  if (declared)
-    snprintf(what, sizeof(what), "answers %s(want 200 400 ) %s, backend: %d X-Api-Key (want 0), "
-             "%d Authorization (want 0)", st, eof ? "closed" : "STILL OPEN", k, a);
-  else
-    snprintf(what, sizeof(what), "answers %s(want 200 400 ) %s", st, eof ? "closed" : "STILL OPEN");
-  row(!strcmp(st, "200 400 ") && eof && !k && !a, name, what);
-}
-
 /* The shapes of several requests a listener that declares nothing relays as
  * they come: each is served on `port` too, with `keys` fields per request
- * left at the backend. ai: the rule counts as an AI gateway's; enforces: it
- * checks the key. */
+ * left at the backend. ai: the rule counts as an AI gateway's. */
 static void
-shapes(uint16_t port, const char *rule, int keys, int ai, int enforces)
+shapes(uint16_t port, const char *rule, int keys, int ai)
 {
   static char near_limit[768 * 1024 + 1024], sent[sizeof(near_limit)], name[192];
   /* TestEppPdNonPdPipeline: a body 64 bytes under the inspected size, cut 64
@@ -567,14 +583,8 @@ shapes(uint16_t port, const char *rule, int keys, int ai, int enforces)
          CHUNKED("application/json", KEY) CHUNKS GET(KEY), 2, 2 * keys, 0, CHUNKS);
   served(port, NAME("a chunked text request, then one"),
          CHUNKED("text/plain", KEY) CHUNKS GET(KEY), 2, 2 * keys, 0, CHUNKS);
-  if (enforces)
-    refused(port, NAME("a last request whose body has arrived in part: refused"),
-            CUT_FIRST, CUT_REST, "400");
-  else if (ai)
-    cut_last_body(port, rule, 1);
-  else
-    served_in_two(port, NAME("a last request whose body has arrived in part"),
-                  CUT_FIRST, CUT_REST, 2, 2 * keys, 0, BODY BODY);
+  served_in_two(port, NAME("a last request whose body has arrived in part"),
+                CUT_FIRST, CUT_REST, 2, 2 * keys, 0, BODY BODY);
   served(port, NAME("empty lines between the requests and after them"),
          POST(KEY) "\r\n" GET(KEY) "\r\n\r\n" GET(KEY) "\r\n", 3, 3 * keys, 0, BODY);
   served(port, NAME("the last one closes the connection"),
@@ -605,12 +615,11 @@ shapes(uint16_t port, const char *rule, int keys, int ai, int enforces)
 
 /* A request whose body is relayed as it comes, then the end of that body and
  * the next request in one read: the first is at the backend already, the
- * second is checked and stripped on its own, or, on a rule that takes one
- * request a read (code), the read is refused. `first` and `next` are the
+ * second is checked and stripped on its own. `first` and `next` are the
  * credential lines. */
 static void
 after_stream(uint16_t port, const char *rule, int kind, const char *first, const char *next,
-             const char *what, const char *code)
+             const char *what)
 {
   static const char *const kinds[] = { "text by length", "chunked text", "chunked JSON" };
   static char body[100400], start[1024], tail[2048], name[160];
@@ -646,47 +655,56 @@ after_stream(uint16_t port, const char *rule, int kind, const char *first, const
                   body + cut, next) < (int)sizeof(tail));
   snprintf(name, sizeof(name), "%s, the end of a streamed body (%s), then the next: %s",
            rule, kinds[kind], what);
-  if (code) {
-    refused_on(fd, name, tail, NULL, code);
-    return;
-  }
   put(fd, tail);
   served_on(fd, name, 2, 0, 0, body);
   close(fd);
 }
 
 /* On a rule that enforces api_key_auth: a read with several requests, the
- * last of which has not all arrived. */
+ * last of which has not all arrived. The ones before it are answered; it is
+ * decided once it is whole, and a large text body goes on as it comes. */
 static void
 unfinished_last(uint16_t port)
 {
-  static const char text[] = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\n"
-                             "Content-Length: 100000\r\n" KEY "\r\nbbbb";
+#define LARGE(h) "POST /p HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\n" \
+                 "Content-Length: 100000\r\n" h "\r\nbbbb"
+  static const char text[] = LARGE(KEY);
   static char sent[1024];
   int fd;
 
-#define NAME(what) "required, a last request whose body has arrived in part, " what ": refused"
-  refused(port, NAME("no key"), POST(KEY) CUT_HEAD("") "{", NULL, "400");
-  refused(port, NAME("a restricted key"), POST(KEY) CUT_HEAD(LIMITED) "{", NULL, "400");
+#define NAME(what) "required, a last request whose body has arrived in part, " what ": the ones before it answered"
+  in_turn(port, NAME("no key"), POST(KEY) CUT_HEAD("") "{", NULL, 1, "", BODY);
+  in_turn(port, NAME("a restricted key"), POST(KEY) CUT_HEAD(LIMITED) "{", NULL, 1, "", BODY);
   assert(snprintf(sent, sizeof(sent), "%s%s", POST(KEY), text) < (int)sizeof(sent));
-  refused(port, NAME("a large text body"), sent, NULL, "400");
-  refused(port, NAME("the third of three"), POST(KEY) GET(KEY) CUT_HEAD(KEY) "{", NULL, "400");
-  refused(port, NAME("its head cut over two reads"), POST(KEY) "POST /v1/compl",
+  in_turn(port, NAME("a large text body"), sent, NULL, 1, "", NULL);
+  in_turn(port, NAME("the third of three"), POST(KEY) GET(KEY) CUT_HEAD(KEY) "{", NULL, 2, "", BODY);
+  in_turn(port, NAME("its head cut over two reads"), POST(KEY) "POST /v1/compl",
           "etions HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
-          "Content-Length: 42\r\n" KEY "\r\n{", "400");
+          "Content-Length: 42\r\n" KEY "\r\n{", 1, "", BODY);
   fd = dial(port);
   forget();
   put(fd, GET(KEY));
   served_on(fd, "required, kept connection, before an unfinished last request", 1, 0, 0, "");
-  refused_on(fd, NAME("in a later read of a kept connection"), POST(KEY) CUT_HEAD(KEY) "{",
-             NULL, "400");
+  forget();
+  in_turn_on(fd, NAME("in a later read of a kept connection"), POST(KEY) CUT_HEAD(KEY) "{",
+             NULL, 1, "", BODY);
+  /* No byte of it is at the backend before its key is checked: not while its
+   * body is awaited, not once that is whole, and not of a large text body,
+   * which is checked at its head. */
+  in_turn(port, NAME("a wrong key"), POST(KEY) CUT_HEAD(WRONG) "{", NULL, 1, "", BODY);
+  in_turn(port, NAME("a wrong key, then the rest of the body: the gate's answer"), POST(KEY) CUT_HEAD(WRONG)
+          "{\"model\":\"m\",", CUT_REST, 1, "401", BODY);
+  in_turn(port, NAME("a large text body, no key: the gate's answer"), POST(KEY) LARGE(""), NULL, 1, "401", BODY);
+  in_turn(port, NAME("a large text body, a wrong key: the gate's answer"), POST(KEY) LARGE(WRONG), NULL,
+          1, "401", BODY);
   refused(port, "required, none, then one whose body has arrived in part: the gate's answer",
           POST("") CUT_HEAD(KEY) "{", NULL, "401");
+#undef LARGE
 #undef NAME
 }
 
-/* A rule that takes one request a read: one is served, more are refused.
- * `cred` is the credential line. */
+/* A rule whose gate or header edit takes one request at a time: one is served,
+ * and two in a read are, one after the other. `cred` is the credential line. */
 static void
 one_a_read(uint16_t port, const char *rule, const char *cred)
 {
@@ -698,7 +716,7 @@ one_a_read(uint16_t port, const char *rule, const char *cred)
   assert(snprintf(two, sizeof(two), "%s%s", one, one) < (int)sizeof(two));
 #define NAME(what) (snprintf(name, sizeof(name), "%s: %s", rule, what), name)
   served(port, NAME("one request"), one, 1, 0, 0, "");
-  refused(port, NAME("two requests in one read: refused"), two, NULL, "400");
+  served(port, NAME("two requests in one read"), two, 2, 0, 0, "");
   fd = dial(port);
   forget();
   put(fd, one);
@@ -706,7 +724,10 @@ one_a_read(uint16_t port, const char *rule, const char *cred)
   forget();
   put(fd, one);
   served_on(fd, NAME("kept connection, the next in its own read"), 1, 0, 0, "");
-  refused_on(fd, NAME("kept connection, two requests in a later read: refused"), two, NULL, "400");
+  forget();
+  put(fd, two);
+  served_on(fd, NAME("kept connection, two requests in a later read"), 2, 0, 0, "");
+  close(fd);
 #undef NAME
 }
 
@@ -748,19 +769,20 @@ unsent(uint16_t port, const char *rule, const char *cred)
   put(fd, m);
   served_on(fd, NAME("the first request"), 1, 0, 0, BODY);
   snprintf(sent, sizeof(sent), "%s%s", m, two_hosts);
-  refused_on(fd, NAME("a request and one with a second Host in a read: the 400"), sent, NULL, "400");
+  forget();
+  in_turn_on(fd, NAME("a request and one with a second Host in a read: answered, then the 400"),
+             sent, NULL, 1, "400", BODY);
 #undef KEPT
 #undef NAME
 }
 
-/* The same with an answer that is owed: the read behind it is not relayed,
- * nothing is written into that answer and the connection ends. `want`: the
- * owed answer, or nothing where the connection ends at once and cuts it. */
+/* The same with an answer that is owed: the requests behind it wait for it.
+ * n, code and bodies as in in_turn_on, the owed request counted. */
 static void
-unsent_behind_owed(uint16_t port, const char *name, const char *sent, const char *want)
+unsent_behind_owed(uint16_t port, const char *name, const char *sent, int n, const char *code,
+                   const char *bodies)
 {
-  char st[64], what[160];
-  int fd = dial(port), eof, reqs, k, same;
+  int fd = dial(port);
 
   forget();
   put(fd, POST(""));
@@ -768,13 +790,7 @@ unsent_behind_owed(uint16_t port, const char *name, const char *sent, const char
   forget();
   put(fd, POST("X-Slow: 1\r\n"));
   usleep(200000);
-  put(fd, sent);
-  answers(fd, 2, st, sizeof(st), &eof);
-  close(fd);
-  backend_saw(&reqs, "X-Api-Key:", &k, BODY, &same);
-  snprintf(what, sizeof(what), "answers '%s' (want '%s') %s, %d requests at the backend (want 1)",
-           st, want, eof ? "closed" : "STILL OPEN", reqs);
-  row(!strcmp(st, want) && eof && reqs == 1 && same, name, what);
+  in_turn_on(fd, name, sent, NULL, n, code, bodies);
 }
 
 int
@@ -817,8 +833,8 @@ main(void)
   served(disabled, "disabled, a Bearer value is not the gateway's", POST(BEARER) GET(BEARER),
          2, 0, 2, BODY);
   served(required, "required, valid and valid", POST(KEY) GET(KEY), 2, 0, 0, BODY);
-  refused(required, "required, valid then none", POST(KEY) GET(""), NULL, "401");
-  refused(required, "required, valid then restricted", POST(KEY) GET(LIMITED), NULL, "403");
+  in_turn(required, "required, valid then none", POST(KEY) GET(""), NULL, 1, "401", BODY);
+  in_turn(required, "required, valid then restricted", POST(KEY) GET(LIMITED), NULL, 1, "403", BODY);
   refused(required, "required, none then valid", POST("") GET(KEY), NULL, "401");
   refused(required, "required, restricted then valid", POST(LIMITED) GET(KEY), NULL, "403");
 
@@ -843,36 +859,34 @@ main(void)
   assert(snprintf(many, sizeof(many), "%s", POST(KEY)) < (int)sizeof(many));
   for (int i = 0; i < 64; i++)
     strcat(many, GET(KEY));
-  refused(required, "required, 65 requests: closed, nothing relayed, the claim given back",
-          many, NULL, "");
+  served(required, "required, 65 requests: each alone, so no such limit", many, 65, 0, 0, BODY);
 
-  /* A Bearer value was the gateway's key for one of them. */
-  refused(required, "Bearer, Bearer", POST(BEARER) GET(BEARER), NULL, "400");
-  refused(required, "X-Api-Key, Bearer", POST(KEY) GET(BEARER), NULL, "400");
-  refused(required, "Bearer, X-Api-Key", POST(BEARER) GET(KEY), NULL, "400");
-  refused(required, "X-Api-Key, Bearer, X-Api-Key", POST(KEY) GET(BEARER) GET(KEY), NULL, "400");
-  refused(required, "Bearer, X-Api-Key with bodies: both claims given back",
-          POST(BEARER) POST(KEY), NULL, "400");
-  refused(required, "Bearer then none: the gate's answer", POST(BEARER) GET(""), NULL, "401");
-  refused(required, "Bearer then restricted: the gate's answer", POST(BEARER) GET(LIMITED), NULL,
-          "403");
+  /* A Bearer value is the gateway's key for one of them: removed there. */
+  served(required, "Bearer, Bearer", POST(BEARER) GET(BEARER), 2, 0, 0, BODY);
+  served(required, "X-Api-Key, Bearer", POST(KEY) GET(BEARER), 2, 0, 0, BODY);
+  served(required, "Bearer, X-Api-Key", POST(BEARER) GET(KEY), 2, 0, 0, BODY);
+  served(required, "X-Api-Key, Bearer, X-Api-Key", POST(KEY) GET(BEARER) GET(KEY), 3, 0, 0, BODY);
+  served(required, "Bearer, X-Api-Key with bodies", POST(BEARER) POST(KEY), 2, 0, 0, BODY BODY);
+  in_turn(required, "Bearer then none: the gate's answer", POST(BEARER) GET(""), NULL, 1, "401", BODY);
+  in_turn(required, "Bearer then restricted: the gate's answer", POST(BEARER) GET(LIMITED), NULL,
+          1, "403", BODY);
   refused(required, "none then Bearer: the gate's answer", POST("") GET(BEARER), NULL, "401");
-  refused(required, "Bearer, and a later head cut over two reads", POST(BEARER) "GET /v1/mod",
-          "els HTTP/1.1\r\nHost: h\r\n" KEY "\r\n", "400");
-  refused(required, "Bearer, and a later request whose body has arrived in part",
+  served_in_two(required, "Bearer, and a later head cut over two reads", POST(BEARER) "GET /v1/mod",
+                "els HTTP/1.1\r\nHost: h\r\n" KEY "\r\n", 2, 0, 0, BODY);
+  in_turn(required, "Bearer, and a later request whose body has arrived in part",
           POST(BEARER) "POST /v1/completions HTTP/1.1\r\nHost: h\r\n"
-          "Content-Type: application/json\r\nContent-Length: 42\r\n" KEY "\r\n{", NULL, "400");
+          "Content-Type: application/json\r\nContent-Length: 42\r\n" KEY "\r\n{", NULL, 1, "", BODY);
   unfinished_last(required);
 
-  /* Rules that take one request a read. */
-  refused(jwt, "jwt, two tokens", POST(TOKEN) GET(TOKEN), NULL, "400");
-  refused(either, "apikey-or-jwt, two keys", POST(KEY) GET(KEY), NULL, "400");
+  /* Rules whose gate or header edit takes one request at a time. */
+  served(jwt, "jwt, two tokens", POST(TOKEN) GET(TOKEN), 2, 0, 0, BODY);
+  served(either, "apikey-or-jwt, two keys", POST(KEY) GET(KEY), 2, 0, 0, BODY);
   one_a_read(jwt, "jwt", TOKEN);
   one_a_read(either, "apikey-or-jwt, a token", TOKEN);
   one_a_read(either, "apikey-or-jwt, a key", KEY);
   for (int kind = 0; kind < 3; kind++) {
-    after_stream(jwt, "jwt", kind, TOKEN, TOKEN, "refused", "400");
-    after_stream(either, "apikey-or-jwt", kind, KEY, TOKEN, "refused", "400");
+    after_stream(jwt, "jwt", kind, TOKEN, TOKEN, "a token, a token");
+    after_stream(either, "apikey-or-jwt", kind, KEY, TOKEN, "a key, a token");
   }
   one_a_read(fwd[0], "required, network identity forwarded", KEY);
   one_a_read(fwd[1], "disabled, network identity forwarded", KEY);
@@ -904,27 +918,27 @@ main(void)
   close(fd);
 
   for (int kind = 0; kind < 3; kind++) {
-    after_stream(required, "required", kind, KEY, KEY, "X-Api-Key, X-Api-Key", NULL);
-    after_stream(required, "required", kind, KEY, BEARER, "X-Api-Key, Bearer", NULL);
-    after_stream(required, "required", kind, BEARER, KEY, "Bearer, X-Api-Key", NULL);
-    after_stream(required, "required", kind, BEARER, BEARER, "Bearer, Bearer", NULL);
+    after_stream(required, "required", kind, KEY, KEY, "X-Api-Key, X-Api-Key");
+    after_stream(required, "required", kind, KEY, BEARER, "X-Api-Key, Bearer");
+    after_stream(required, "required", kind, BEARER, KEY, "Bearer, X-Api-Key");
+    after_stream(required, "required", kind, BEARER, BEARER, "Bearer, Bearer");
   }
 
-  /* What an undeclared rule serves, one with disabled or required serves,
-   * but for a last request that has not all arrived. */
-  shapes(none, "not declared", 1, 0, 0);
-  shapes(disabled, "disabled", 0, 0, 0);
-  shapes(disabled_sse, "disabled with sse_mode", 0, 1, 0);
-  shapes(required, "required", 0, 1, 1);
+  /* What an undeclared rule serves, one with disabled or required serves. */
+  shapes(none, "not declared", 1, 0);
+  shapes(disabled, "disabled", 0, 0);
+  shapes(disabled_sse, "disabled with sse_mode", 0, 1);
+  shapes(required, "required", 0, 1);
   unsent(none_sse, "with sse_mode", "");
   unsent(disabled_sse, "disabled with sse_mode", KEY);
   unsent(required, "required", KEY);
-  unsent_behind_owed(none_sse, "with sse_mode, one that names another model behind an owed answer", POST_N(""), "200 ");
-  unsent_behind_owed(none_sse, "with sse_mode, two in a read behind an owed answer", POST("") POST_N(""), "200 ");
+  unsent_behind_owed(none_sse, "with sse_mode, one that names another model behind an owed answer", POST_N(""), 2, "", BODY BODY_N);
+  unsent_behind_owed(none_sse, "with sse_mode, two in a read behind an owed answer", POST("") POST_N(""), 3, "", BODY BODY BODY_N);
   unsent_behind_owed(none_sse, "with sse_mode, one with a second Host behind an owed answer",
-                     "GET /v1/models HTTP/1.1\r\nHost: h\r\nHost: i\r\n\r\n", "");
+                     "GET /v1/models HTTP/1.1\r\nHost: h\r\nHost: i\r\n\r\n", 1, "400", BODY);
   /* The control: nothing is declared, so api_key_auth plays no part. */
-  cut_last_body(none_sse, "not declared, with sse_mode", 0);
+  served_in_two(none_sse, "not declared, with sse_mode: a last request whose body has arrived in part",
+                CUT_FIRST, CUT_REST, 2, 2, 0, BODY BODY);
 
   snprintf(many, sizeof(many), "%d of %d left open", claims_settle(), (int)claims);
   row(claims_open() == 0, "every token claim of the run is given back", many);

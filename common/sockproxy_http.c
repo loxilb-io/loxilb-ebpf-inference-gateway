@@ -3482,6 +3482,8 @@ skip_deferred_masking:
       shutdown(rfd_ent->fd, SHUT_RDWR);   /* the held client's answer is out */
     } else if (sp_pool_held_end_due(rfd_ent)) {
       shutdown(rfd_ent->fd, SHUT_RDWR);   /* its pool is gone and the owed answer is out */
+    } else {
+      sp_h1_hold_done(rfd_ent);
     }
     pfe_ent_accouting(rfd_ent, n, 1);
     PROXY_ENT_UNLOCK(rfd_ent);
@@ -11585,6 +11587,9 @@ sp_fc_h1_refuse(proxy_fd_ent_t *pfe, proxy_epval_t *tepval, fc_verdict_t v,
   if (keep) {
     cresp_note_local_answer(pfe);
     sp_h1_kept_request_reset(pfe);
+    PROXY_ENT_LOCK(pfe);
+    sp_h1_hold_done(pfe);
+    PROXY_ENT_UNLOCK(pfe);
     return SP_FC_H1_KEPT;
   }
   return SP_FC_H1_REFUSED;
@@ -13400,6 +13405,22 @@ cresp_head_pop(proxy_fd_ent_t *pfe)
   }
 }
 
+/* Whether this client's requests are taken one at a time: the next one waits
+ * until the answer before it is out (sp_h1_hold_next). So it is where the
+ * listener checks or routes each request. Not where a rule's answers cannot
+ * be followed here (the kernel carries them) or its requests are decided by
+ * their own arm (prefill/decode, MCP, an L7 policy). */
+static int
+sp_h1_one_at_a_time(proxy_fd_ent_t *pfe)
+{
+  proxy_map_ent_t *node = (proxy_map_ent_t *)pfe->head;
+  const sp_pool_index_t *ix = node ? sp_pool_index(node) : NULL;
+
+  return ix && ix->n && !ix->no_hold && !node->val.sockmap_en && !l7_policy_on(node) &&
+         !atomic_load_explicit(&pfe->hc_accel, memory_order_relaxed) &&
+         (ix->first->ai_gw_mode || ix->routes_by_request || proxy_svc_forwards_netid(node));
+}
+
 static int
 creq_on_message_complete(llhttp_t *parser)
 {
@@ -13421,7 +13442,9 @@ creq_on_message_complete(llhttp_t *parser)
   log_debug("[CRESP_REQ] fd=%d request framed, forwarded=%u completed=%u", pfe->fd,
             atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed),
             atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed));
-  return 0;
+  /* The framer stops here, so that the read is cut at the request's end. An
+   * upgrade request stops it by itself. */
+  return !parser->upgrade && sp_h1_one_at_a_time(pfe) ? HPE_PAUSED : 0;
 }
 
 /* The rest of the request framer's callbacks feed the half-close
@@ -13535,6 +13558,7 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
   if (!client || len == 0) {
     return HPE_OK;
   }
+  client->creq_take = (uint32_t)len;
   if (!client->creq_parser_inited) {
     creq_parser_init(client);
   }
@@ -13552,6 +13576,12 @@ creq_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     return HPE_PAUSED_UPGRADE;
   }
   rerr = llhttp_execute(&client->creq_parser, (const char *)msg, len);
+  if (rerr == HPE_PAUSED) {
+    /* Stopped at a request's end (creq_on_message_complete). */
+    client->creq_take = (uint32_t)(llhttp_get_error_pos(&client->creq_parser) - (const char *)msg);
+    llhttp_resume(&client->creq_parser);
+    rerr = HPE_OK;
+  }
   if (rerr == HPE_PAUSED_UPGRADE) {
     /* An upgrade request. It is framed like any other, and the framer stays
      * paused until the client's next read, when sp_h1_switched() looks at
@@ -13856,6 +13886,7 @@ cresp_feed(proxy_fd_ent_t *client, const void *msg, size_t len)
     /* What follows may still be the middle of an answer: no status line goes
      * out until a message is framed to its end. */
     sp_answer_framing_lost(&client->cresp_in_msg);
+    client->cresp_lost = 1;   /* its end is not seen: nothing waits for it */
   }
 }
 
@@ -15508,6 +15539,9 @@ pd_resume_parked(int fd)
         pfe->read_paused = 0;
         sp_notify_arm(proxy_struct->ns, pfe->fd, NOTI_TYPE_IN | NOTI_TYPE_HUP,
                       pfe, pfe->gen);
+        PROXY_ENT_LOCK(pfe);
+        sp_h1_hold_done(pfe);
+        PROXY_ENT_UNLOCK(pfe);
         return;
       }
       return;                      /* answered with a close, or cut short: ended */
@@ -15982,6 +16016,103 @@ sp_h1_json_stream_read(proxy_fd_ent_t *pfe, const uint8_t *data, size_t len,
   }
   return 0;
 }
+
+/* An earlier request's answer is not out yet: not framed to its end, or bytes
+ * of it still queued for the client. The entry is locked. */
+static int
+sp_h1_answer_owed(proxy_fd_ent_t *pfe)
+{
+  return !pfe->cresp_lost &&
+         (atomic_load_explicit(&pfe->cresp_forwarded, memory_order_relaxed) >
+            atomic_load_explicit(&pfe->cresp_completed, memory_order_relaxed) ||
+          pfe->cache_head != NULL || pfe->cache_draining);
+}
+
+/* Asked before each client read: 1 when the next request is here (in the rest
+ * of the last read, or in the socket) and an earlier answer is not out yet.
+ * The client is then not read: its request waits, and a client that leaves is
+ * seen by the hang-up. OUT stays armed for answer bytes still queued. */
+static int
+sp_h1_hold_next(proxy_fd_ent_t *pfe)
+{
+  int hold = 0;
+  uint8_t c;
+
+  if (pfe->odir || pfe->h2_session || pfe->rcv_off || pfe->creq_blk.open)
+    return 0;
+  PROXY_ENT_LOCK(pfe);
+  if (sp_h1_answer_owed(pfe) &&
+      (pfe->creq_rest ||
+       (sp_h1_one_at_a_time(pfe) &&
+        llhttp_get_errno(&pfe->creq_parser) != HPE_PAUSED_UPGRADE &&   /* not a switched protocol */
+        ((pfe->ssl && SSL_pending(pfe->ssl) > 0) ||
+         recv(pfe->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0)))) {
+    hold = pfe->creq_held = pfe->read_paused = 1;
+    sp_notify_arm(proxy_struct->ns, pfe->fd,
+                  NOTI_TYPE_HUP | (pfe->cache_head ? NOTI_TYPE_OUT : 0), pfe, pfe->gen);
+  }
+  PROXY_ENT_UNLOCK(pfe);
+  return hold;
+}
+
+/* Where an answer has gone out, with the entry locked: the client's next
+ * request is taken if none is owed any more. Armed for OUT, which comes at
+ * once: bytes kept here or in the TLS library raise no read event. */
+void
+sp_h1_hold_done(proxy_fd_ent_t *pfe)
+{
+  if ((pfe->creq_held || pfe->creq_rest ||
+       (pfe->ssl && !pfe->odir && !pfe->h2_session && !pfe->read_paused &&   /* a pause has its own wake */
+        sp_h1_one_at_a_time(pfe) && SSL_pending(pfe->ssl) > 0)) && !sp_h1_answer_owed(pfe)) {
+    pfe->creq_held = 1;
+    sp_notify_arm(proxy_struct->ns, pfe->fd,
+                  NOTI_TYPE_IN | NOTI_TYPE_OUT | NOTI_TYPE_HUP, pfe, pfe->gen);
+  }
+}
+
+/* A client read: the rest of an earlier read first, a piece at a time so that
+ * many small requests in one read do not copy all of it for each. */
+static int
+sp_h1_client_read(proxy_fd_ent_t *pfe, int fd, uint8_t *buf, size_t len)
+{
+  size_t n = pfe->creq_rest_len - pfe->creq_rest_off;
+
+  if (!pfe->creq_rest)
+    return proxy_sock_read(pfe, fd, buf, len);
+  if (n > len)
+    n = len;
+  if (n > 16 * 1024)
+    n = 16 * 1024;
+  memcpy(buf, pfe->creq_rest + pfe->creq_rest_off, n);
+  pfe->creq_rest_off += (uint32_t)n;
+  return (int)n;
+}
+
+/* After creq_feed: what the read holds past its request's end is kept for
+ * later (empty lines are not). Returns the bytes that stay, -1 on no memory. */
+static int
+sp_h1_cut_read(proxy_fd_ent_t *pfe, const uint8_t *rd, int rc)
+{
+  uint32_t left = (uint32_t)rc - pfe->creq_take;
+
+  while (left && (rd[rc - left] == '\r' || rd[rc - left] == '\n'))
+    left--;
+  if (pfe->creq_rest) {
+    pfe->creq_rest_off -= left;      /* the read came from there */
+  } else if (left) {
+    if (!(pfe->creq_rest = malloc(left)))
+      return -1;
+    memcpy(pfe->creq_rest, rd + rc - left, left);
+    pfe->creq_rest_off = 0;
+    pfe->creq_rest_len = left;
+  }
+  if (pfe->creq_rest && pfe->creq_rest_off == pfe->creq_rest_len) {
+    free(pfe->creq_rest);
+    pfe->creq_rest = NULL;
+  }
+  return (int)pfe->creq_take;
+}
+
 int
 handle_client_data(int fd, proxy_fd_ent_t *pfe,
                    struct llb_sockmap_key *key, struct llb_sockmap_key *rkey)
@@ -16000,6 +16131,12 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
   if (pfe->odir == 0 && pfe->reap_resp) {
     sp_reap_finish(pfe);
     return 0;
+  }
+
+  if (pfe->creq_held) {   /* whether it goes on waiting is asked again below */
+    pfe->creq_held = 0;
+    pfe->read_paused = pfe->qos_parked;
+    sp_notify_arm(proxy_struct->ns, fd, NOTI_TYPE_IN | NOTI_TYPE_HUP, pfe, pfe->gen);
   }
 
   // CRITICAL: Bidirectional backpressure check (inter-event check)
@@ -16035,7 +16172,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
   }
 
   // Skip reading if destination is under backpressure
-  if (has_backpressure) {
+  if (has_backpressure && !pfe->creq_rest) {
     // CRITICAL FIX: Disable EPOLLIN to prevent infinite event loop
     // Without this, epoll keeps firing because the EPOLLIN event is never consumed
     if (!pfe->read_paused) {
@@ -16083,10 +16220,14 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
     size_t rd_want = SP_SOCK_MSG_LEN - pfe->rcv_off;
     uint64_t qos_grant = 0;
 
+    if (sp_h1_hold_next(pfe))
+      goto burst_break;
+    int shaped = qos_b && !pfe->creq_rest;   /* kept bytes were charged when read */
+
     if (pfe->json_stream_route_pending)
       rd_want = sp_json_route_read_want(pfe->rcvbuf, pfe->rcv_off, rd_want);
 
-    if (qos_b && rd_want > 0) {
+    if (shaped && rd_want > 0) {
       qos_grant = qos_bucket_take(qos_b, rd_want);
       if (qos_grant == 0) {
         if (qos_park_reader(qos_b, pfe, fd) == 0) {
@@ -16100,7 +16241,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
       rd_want = (size_t)qos_grant;
     }
 
-    int rc = proxy_sock_read(pfe, fd, pfe->rcvbuf + pfe->rcv_off, rd_want);
+    int rc = sp_h1_client_read(pfe, fd, pfe->rcvbuf + pfe->rcv_off, rd_want);
     int saved_errno = errno;  // Save errno immediately after recv()
     int h1_switched = 0;      /* this client read belongs to a switched protocol */
     if (rc > 0) {
@@ -16111,7 +16252,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
       }
     }
 
-    if (qos_b) {
+    if (shaped) {
       if (rc > 0) {
         if ((uint64_t)rc < qos_grant) {
           /* short read: return the unread part of the grant */
@@ -16248,6 +16389,11 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
         if (fv != CREQ_RELAY) {
           if (sp_h1_framing_refuse(pfe, fv, ferr, fwd_before) > 0)
             goto burst_break;
+          return -1;
+        }
+        rc = sp_h1_cut_read(pfe, pfe->rcvbuf + pfe->rcv_off, rc);
+        if (rc < 0) {
+          sp_client_refused_close(pfe);
           return -1;
         }
         /* On a listener with an L7 policy, one whose rules route each
@@ -17268,6 +17414,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
               if (fwd_rc == SP_FWD_KEPT)    return 0;   /* refused, answered, connection kept */
               if (fwd_rc == SP_FWD_CONNECTING) return 0; /* held — the leg's writable event forwards */
               if (fwd_rc == SP_FWD_RESTART) return -1;  /* error — restart/close */
+              if (fwd_rc == SP_FWD_DONE && pfe->creq_rest) continue; /* the next one waits */
               if (fwd_rc == SP_FWD_DONE)    break;      /* forwarded — wait for backend */
               /* SP_FWD_NOBACKEND: setup ok but rfd[0]<=0 — fall through to `continue`. */
             }
@@ -17698,7 +17845,7 @@ handle_client_data(int fd, proxy_fd_ent_t *pfe,
       // If destination cache just crossed high water mark, stop reading immediately
       // This prevents cache overflow during high-throughput bursts
       for (int k = 0; k < pfe->n_rfd; k++) {
-        if (pfe->rfd_ent[k] && pfe->rfd_ent[k]->cache_backpressure) {
+        if (pfe->rfd_ent[k] && pfe->rfd_ent[k]->cache_backpressure && !pfe->creq_rest) {
           goto burst_break;
         }
       }

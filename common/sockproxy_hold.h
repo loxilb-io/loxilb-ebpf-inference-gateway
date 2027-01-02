@@ -53,6 +53,9 @@ int sp_notify_arm(void *ns, int fd, notify_type_t type, struct proxy_fd_ent *pfe
  * (check_client_eof_keep.sh). */
 int sp_client_eof_keep(struct proxy_fd_ent *pfe);
 
+/* Whether a client of this connection's rule that half-closes may be held. */
+int sp_hold_applies(const struct proxy_fd_ent *pfe);
+
 /* The response framer saw an answer begin or end (interim responses are not
  * answers). Client's lock held, or the backend's worker at its EOF. */
 void sp_hold_answer_began(struct proxy_fd_ent *client);

@@ -277,6 +277,8 @@ void sp_reap_finish(proxy_fd_ent_t *pfe);
  * connection it keeps (Connection: keep-alive); 0 = written, kept; -1 = the
  * connection was ended (answered with a close, or cut short). */
 int sp_fc_shed_answer_kept(proxy_fd_ent_t *pfe);
+/* A client's answer is out (sockproxy_http.c): its waiting request is next. */
+void sp_h1_hold_done(proxy_fd_ent_t *pfe);
 /* Hand a response of `kind` to the connection's owner worker and end the
  * connection there (sockproxy_health.c; the reaper's own entry point). The
  * caller holds PROXY_LOCK. */

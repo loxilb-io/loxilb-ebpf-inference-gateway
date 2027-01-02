@@ -19,6 +19,9 @@ connection struct; the client is one end of a socket pair. Rows:
           by request, or whose rule takes a JWT, gets bad_request. A rule
           with required or disabled alone does not refuse the read here
           (test_multi_read_served.c).
+  one     a listener whose requests are taken one at a time: which it is, a
+          read cut at its request's end at every place a stream can be cut,
+          when a client is left unread, and what its resume waits for.
 """
 import os
 from pathlib import Path
@@ -65,6 +68,11 @@ parts = [
     func("static int\nsp_multi_read_refused("),
     cut("static void\ncresp_head_push(", "\ncreq_feed("),
     func("static int\nsp_client_tx_queued("),
+    func("static int\nsp_h1_answer_owed("),
+    func("static int\nsp_h1_hold_next("),
+    func("void\nsp_h1_hold_done("),
+    func("static int\nsp_h1_client_read("),
+    func("static int\nsp_h1_cut_read("),
 ]
 # The answer of a prefill/decode rule, where the tree has it.
 PD = "static int\nsp_pd_multi_read("
@@ -106,7 +114,9 @@ fixture = r'''
 static proxy_struct_t context;
 proxy_struct_t *proxy_struct = &context;
 static proxy_epval_t pool;
-static int routes, denies, armed;
+static int routes, netid, denies, armed, arm_type;
+static sp_pool_index_t pools;   /* the listener's index: none unless a row says so */
+static int with_index;
 static char pd_text[1024];
 static struct {
   char id[256], model[256], tenant[128], key[64], user[128], net[64], origin[64], objective[64], code[64];
@@ -129,15 +139,21 @@ void hc_req_headers_done(proxy_fd_ent_t *p) { (void)p; }
 proxy_epval_t *sp_pool_first(const proxy_map_ent_t *e) { return e ? &pool : NULL; }
 int sp_listener_routes_by_request(const proxy_map_ent_t *n) { (void)n; return routes; }
 int ai_security_should_strip_api_key(uint8_t policy) { return policy != 0; }
-int proxy_svc_forwards_netid(proxy_map_ent_t *n) { (void)n; return 0; }
+int proxy_svc_forwards_netid(proxy_map_ent_t *n) { (void)n; return netid; }
+const sp_pool_index_t *sp_pool_index(const proxy_map_ent_t *n) { (void)n; return with_index ? &pools : NULL; }
+int proxy_sock_read(proxy_fd_ent_t *p, int fd, void *buf, size_t len)
+{ (void)p; return (int)recv(fd, buf, len, MSG_DONTWAIT); }
 int ai_gw_class_on(void) { return 0; }
+/* The TLS library is a stub: no row runs over real TLS. */
+static int tls_pending;
+#define SSL_pending(s) ((void)(s), tls_pending)
 uint64_t get_timestamp_ns(void) { return 1; }
 /* Named by a part of sockproxy_pd_core.c no row reaches; a sanitizer build keeps it. */
 int extract_usage_tokens(const char *b, size_t n, int *pt, int *ct) { (void)b; (void)n; (void)pt; (void)ct; return 0; }
 void *notify_priv_of_fd(void *ctx, int fd, uint64_t *gen) { (void)ctx; (void)fd; (void)gen; return NULL; }
 int notify_delete_ent(void *ctx, int fd, int evict) { (void)ctx; (void)fd; (void)evict; return 0; }
 int sp_notify_arm(void *ns, int fd, notify_type_t t, proxy_fd_ent_t *p, uint64_t g)
-{ (void)ns; (void)fd; (void)t; (void)p; (void)g; armed++; return 0; }
+{ (void)ns; (void)fd; (void)p; (void)g; armed++; arm_type = (int)t; return 0; }
 /* The class counters' writer: only its latch matters here. */
 static int resp_note_write_(uint8_t *noted, uint64_t start, uint16_t status, int ttfb)
 { (void)start; (void)status; (void)ttfb; if (*noted) return 0; *noted = 1; return 1; }
@@ -228,7 +244,7 @@ static void finish(proxy_fd_ent_t *p)
   shutdown(p->fd, SHUT_WR);
   while (n < sizeof(got) - 1 && (r = read(client, got + n, sizeof(got) - 1 - n)) > 0) n += (size_t)r;
   got[n] = 0;
-  close(p->fd); close(client); free(p->rcvbuf); free(p);
+  close(p->fd); close(client); free(p->creq_rest); free(p->rcvbuf); free(p);
 }
 #define SET(f, v) snprintf(p->f, sizeof(p->f), "%s", v)
 #define R1 "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody"
@@ -273,6 +289,142 @@ static void rule(int policy, int pd, int by_request, int mcp)
   memset(&pool, 0, sizeof(pool));
   pool.apikey_auth = (uint8_t)policy; pool.pd_disagg_enabled = (uint8_t)pd; pool.mcp_stateless = (uint8_t)mcp;
   routes = by_request;
+}
+/* A listener with an index: one AI-gateway rule, no key check. */
+static void one_rule(void)
+{
+  rule(0, 0, 0, 0);
+  memset(&pools, 0, sizeof(pools));
+  pool.ai_gw_mode = 1; pools.n = 1; pools.first = &pool; with_index = 1; netid = 0;
+}
+static int taken_n, owed_max;
+static char taken[8][128];
+/* The client's readable event as handle_client_data takes it: asked whether
+ * to read, the read, the framing and the cut; a request that is whole is
+ * forwarded and the buffer starts again. 1: the client was left unread. */
+static int event(proxy_fd_ent_t *p)
+{
+  static char rd[4096];
+  int n;
+
+  p->creq_held = p->read_paused = 0;
+  for (;;) {
+    uint32_t fwd = atomic_load(&p->cresp_forwarded);
+
+    if (sp_h1_hold_next(p)) return 1;
+    n = sp_h1_client_read(p, p->fd, (uint8_t *)rd, sizeof(rd) - 1);
+    if (n <= 0) return 0;
+    rd[n] = 0;
+    assert(client_read(p, rd) == 0);
+    p->rcv_off += p->creq_take;
+    if (atomic_load(&p->cresp_forwarded) == fwd) continue;
+    if ((int)(atomic_load(&p->cresp_forwarded) - atomic_load(&p->cresp_completed)) > owed_max)
+      owed_max = (int)(atomic_load(&p->cresp_forwarded) - atomic_load(&p->cresp_completed));
+    assert(taken_n < 8 && p->rcv_off < sizeof(taken[0]));
+    snprintf(taken[taken_n++], sizeof(taken[0]), "%.*s", (int)p->rcv_off, (char *)p->rcvbuf);
+    p->rcv_off = p->parsed_off = 0;
+  }
+}
+static void answered(proxy_fd_ent_t *p)
+{
+  atomic_fetch_add(&p->cresp_completed, 1);
+  sp_h1_hold_done(p);
+}
+static int same(const char *got_, const char *want)
+{
+  return !strcmp(got_ + strspn(got_, "\r\n"), want);   /* an empty line before a request is no part of it */
+}
+#define R3 "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+#define UP "GET /u HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n"
+static void one_at_a_time(void)
+{
+  static const char all[] = R1 "\r\n" R2 R3;
+  proxy_fd_ent_t *p;
+  proxy_map_ent_t *node;
+  int good = 0, cuts = 0, r;
+
+  one_rule();
+  p = conn(); node = (proxy_map_ent_t *)p->head;
+  row(sp_h1_one_at_a_time(p), "one: an AI-gateway rule: yes");
+  pools.no_hold = 1;
+  row(!sp_h1_one_at_a_time(p), "one: with a prefill/decode, MCP or accelerated rule on the listener: no");
+  pools.no_hold = 0; node->val.sockmap_en = 1;
+  row(!sp_h1_one_at_a_time(p), "one: acceleration switched on later: no");
+  node->val.sockmap_en = 0; atomic_store(&p->hc_accel, 1);
+  row(!sp_h1_one_at_a_time(p), "one: a connection the kernel was given: no");
+  atomic_store(&p->hc_accel, 0); pool.ai_gw_mode = 0;
+  row(!sp_h1_one_at_a_time(p), "one: a single plain rule: no");
+  pools.routes_by_request = 1;
+  row(sp_h1_one_at_a_time(p), "one: plain rules that route each request: yes");
+  pools.routes_by_request = 0; netid = 1;
+  row(sp_h1_one_at_a_time(p), "one: a plain rule that forwards network identity: yes");
+  with_index = 0;
+  row(!sp_h1_one_at_a_time(p), "one: a listener without a rule: no");
+  finish(p);
+
+  /* Three requests and an empty line, in two reads cut at every place. */
+  one_rule();
+  for (size_t c = 0; c < sizeof(all); c++, cuts++) {
+    int ok;
+
+    p = conn(); taken_n = owed_max = 0;
+    assert(write(client, all, c) == (ssize_t)c);
+    event(p);
+    assert(write(client, all + c, sizeof(all) - 1 - c) == (ssize_t)(sizeof(all) - 1 - c));
+    ok = event(p) == 1 && taken_n == 1 && same(taken[0], R1);
+    answered(p); ok = ok && p->creq_held && event(p) == 1 && taken_n == 2 && same(taken[1], R2);
+    answered(p); ok = ok && p->creq_held && event(p) == 0 && taken_n == 3 && same(taken[2], R3);
+    armed = 0; answered(p);
+    ok = ok && !armed && !p->creq_held && !p->creq_rest && owed_max == 1 && !denies;
+    good += ok;
+    if (!ok) printf("     cut at %zu: %d taken, at most %d owed\n", c, taken_n, owed_max);
+    finish(p);
+  }
+  printf("     %d of %d cuts\n", good, cuts);
+  row(good == cuts && cuts == (int)sizeof(all), "one: three requests cut at every place: each alone, whole, after the answer before it");
+
+  p = conn(); assert(write(client, R2, strlen(R2)) > 0);
+  row(!sp_h1_hold_next(p) && !armed && !p->read_paused, "one: nothing owed: the client is read");
+  atomic_store(&p->cresp_forwarded, 1);
+  row(sp_h1_hold_next(p) && p->creq_held && p->read_paused && arm_type == NOTI_TYPE_HUP,
+      "one: an answer owed and bytes there: left unread, the hang-up armed");
+  armed = 0; sp_h1_hold_done(p);
+  row(!armed, "one: its resume waits for the answer");
+  atomic_store(&p->cresp_completed, 1); p->cache_head = (void *)p; sp_h1_hold_done(p);
+  row(!armed, "one: and for the answer's bytes that are still queued");
+  row(sp_h1_hold_next(p) && arm_type == (NOTI_TYPE_HUP | NOTI_TYPE_OUT),
+      "one: with bytes queued the client is left unread and OUT stays armed");
+  p->cache_head = NULL; armed = 0; sp_h1_hold_done(p);
+  row(armed == 1 && p->creq_held && arm_type == (NOTI_TYPE_IN | NOTI_TYPE_OUT | NOTI_TYPE_HUP),
+      "one: the answer is out: armed for an event that comes at once");
+  atomic_store(&p->cresp_forwarded, 2); p->cresp_lost = 1;
+  row(!sp_h1_hold_next(p), "one: an answer that could not be framed is not waited for");
+  p->cresp_lost = 0; p->creq_blk.open = 1;
+  row(!sp_h1_hold_next(p), "one: a request under way is read to its end");
+  finish(p);
+  p = conn(); atomic_store(&p->cresp_forwarded, 1); armed = 0;
+  row(!sp_h1_hold_next(p) && !armed, "one: an answer owed and no bytes: the client stays armed for reading");
+  atomic_store(&p->cresp_completed, 1); sp_h1_hold_done(p);
+  row(!armed, "one: nothing waits: an answer's end arms nothing");
+  assert(client_read(p, UP) == 0 && write(client, "x", 1) == 1);
+  row(!sp_h1_hold_next(p), "one: behind an upgrade request the client is read");
+  finish(p);
+  /* The next request is in the TLS library alone: none of it was read. */
+  p = conn(); p->ssl = p; tls_pending = 5; armed = 0;
+  atomic_store(&p->cresp_forwarded, 1); sp_h1_hold_done(p); r = armed;
+  atomic_store(&p->cresp_completed, 1); sp_h1_hold_done(p);
+  row(!r && armed == 1 && p->creq_held && arm_type == (NOTI_TYPE_IN | NOTI_TYPE_OUT | NOTI_TYPE_HUP),
+      "one: TLS library a stub: bytes in it alone are taken once the answer is out");
+  p->creq_held = armed = 0;
+  p->read_paused = 1; sp_h1_hold_done(p); p->read_paused = 0;
+  p->h2_session = (void *)p; sp_h1_hold_done(p); p->h2_session = NULL;
+  p->odir = 1; sp_h1_hold_done(p); p->odir = 0;
+  pools.no_hold = 1; sp_h1_hold_done(p); pools.no_hold = 0;
+  tls_pending = 0; sp_h1_hold_done(p);
+  row(!armed && !p->creq_held, "one: TLS library a stub: not for a client paused otherwise, HTTP/2, a backend, "
+      "another listener, or with nothing in it");
+  finish(p);
+  with_index = 0;
 }
 int main(void)
 {
@@ -366,6 +518,7 @@ int main(void)
     snprintf(what, sizeof(what), "pd: the same on a listener that routes by request, mode %d: bad_request", policy);
     row(r == -1 && early("bad_request"), what);
   }
+  one_at_a_time();
   sp_pd_refusal_tick();
   printf("test_multi_read_refusal: %d rows, %d failed\n", rows, bad);
   return bad != 0;

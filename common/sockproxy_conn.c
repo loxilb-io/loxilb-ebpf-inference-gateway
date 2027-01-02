@@ -1372,6 +1372,8 @@ pfe_recycle(proxy_fd_ent_t *pfe)
   free(pfe->pd_client_finish);
   pfe->pd_client_finish = NULL;
   atomic_store_explicit(&pfe->pd_client_finished, 0, memory_order_relaxed);
+  free(pfe->creq_rest);
+  pfe->creq_rest = NULL;
   /* The last request's prefix-routing state: nothing reads it on the freelist. */
   pfe_radix_req_release(pfe);
 
